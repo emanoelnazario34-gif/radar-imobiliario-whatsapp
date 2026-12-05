@@ -585,8 +585,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html(self, status: int, filename: str) -> None:
+        path = BASE_DIR / filename
+        try:
+            body = path.read_bytes()
+        except OSError:
+            self._send_text(404, "Not found")
+            return
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path in ("/privacidade", "/termos"):
+            self._send_html(200, "privacidade.html" if parsed.path == "/privacidade" else "termos.html")
+            return
         if parsed.path == "/health":
             sections = load_knowledge()
             filled = sum(1 for v in sections.values() if v and "[PREENCHER" not in v.upper())
