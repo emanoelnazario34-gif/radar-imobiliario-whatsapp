@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: radar-imobiliario-whatsapp
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 server.py
+    envVars:
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        value: "1544296048760000"
+      - key: WHATSAPP_BUSINESS_ACCOUNT_ID
+        value: "2701432536966681"
