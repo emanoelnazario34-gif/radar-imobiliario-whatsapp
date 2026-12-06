@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""
+Teste do servidor webhook com payloads simulados da Meta.
+
+Nao chama a Graph API de verdade: o servidor roda com MOCK_SEND=1 e grava
+as respostas em um arquivo JSONL temporario, que este teste le e verifica.
+
+Uso:
+    python3 test_webhook.py
+
+Verifica (servidor principal, knowledge.md do Radar Imobiliário):
+  1. GET /health responde 200 e informa secoes da base de conhecimento
+  2. GET /webhook com verify_token correto devolve o challenge; com token
+     errado devolve 403
+  3. POST /webhook com texto normal -> resposta placeholder (mock)
+  4. POST /webhook com "quero falar com um humano" -> resposta de handoff
+  5. Mensagem duplicada (mesmo id) e ignorada — nao gera segundo envio
+  6. Payload so com status (sem messages) e ignorado — nenhum envio
+  7. Assinatura X-Hub-Signature-256 invalida -> 401
+  8. Pergunta sobre horario -> "sempre aberto" (Radar Imobiliário, 24h),
+     sem mostrar [PREENCHER] ao cliente
+  9. Mensagem de midia (imagem) e de audio -> resposta de midia (pedir texto)
+ 10. Reacao (emoji) nao gera resposta
+ 11. Mensagem interativa (botao "falar com humano") -> handoff
+ 12. Rate limit por remetente (5/min neste teste) — mensagens alem do
+      limite sao ignoradas, sem resposta
+ 13. Arquivo de log e criado e registra as mensagens recebidas
+ 14. Triagem imobiliária: "Quero um apartamento" -> perguntas de
+      qualificação em uma só mensagem (comprar/alugar, tipo, cidade/bairro,
+      quartos, orçamento) + direcionamento ao corretor
+ 15. Triagem com detalhes: "Quero comprar uma casa em São Paulo" ->
+      resumo do que foi entendido + corretor vai entrar em contato,
+      sem inventar imóveis nem preços
+ 16. Pergunta de preço -> "a negociar"
+ 17. Pergunta de horário (remetente novo) -> "sempre aberto"
+ 18. Demo (DEMO.md): as 3 conversas simuladas — (a) comprar casa,
+     (b) alugar apartamento com orçamento do cliente, (c) preço ->
+     horário -> corretor — com as respostas exatas do servidor
+
+Verifica (segundo servidor, knowledge.md preenchido em arquivo temporario):
+ 14. Saudacao e horario preenchidos sao devolvidos ao cliente
+ 15. Pergunta do FAQ preenchido e respondida com a resposta cadastrada
+
+Verifica (terceiro servidor, modo treino):
+ 19. Nao-treinador nao salva treino ("treinar: ..." recebe resposta normal,
+      sem revelar os comandos) e nada e gravado em training.json
+ 20. Treinador salva par ("treinar: pergunta | resposta") com confirmacao
+ 21. Par treinado sobrescreve a resposta de knowledge.md (preco)
+ 22. "treinar listar" lista os treinos salvos numerados
+ 23. "treinar simular: ..." responde com prefixo [SIMULACAO] e a resposta normal
+ 24. "treinar" sozinho mostra a ajuda com os comandos
+ 25. "treinar:" sem "|" explica o formato
+ 26. "treinar apagar 1" remove o par e confirma; lista fica vazia
+ 27. "treinar apagar 99" avisa que o numero nao existe
+ 28. "aprender: ..." salva a dica e ela responde quando nenhuma outra regra casa
+ 29. GET /treino sem token devolve 403; com token devolve 200 com a pagina
+ 30. POST /treino action=add salva o par; action=simulate devolve JSON com [SIMULACAO]
+ 31. POST /treino sem token devolve 403
+"""
+import hashlib
+import hmac
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+SERVER = BASE_DIR / "server.py"
+PORT = 8765
+PORT_FILLED = 8766
+PORT_TRAINER = 8767
+BASE_URL = f"http://127.0.0.1:{PORT}"
+BASE_URL_FILLED = f"http://127.0.0.1:{PORT_FILLED}"
+BASE_URL_TRAINER = f"http://127.0.0.1:{PORT_TRAINER}"
+TRAINER = "559496642519"
+
+VERIFY_TOKEN = "test_verify_123456"
+APP_SECRET = "test_app_secret_abcdef"
+
+PASS = []
+FAIL = []
+
+
+def check(name, condition, detail=""):
+    if condition:
+        PASS.append(name)
+        print(f"  PASS: {name}")
+    else:
+        FAIL.append(name)
+        print(f"  FAIL: {name} {detail}")
+
+
+def sign(body: bytes) -> str:
+    return "sha256=" + hmac.new(APP_SECRET.encode(), body, hashlib.sha256).hexdigest()
+
+
+def http(base, method, path, body=None, headers=None):
+    req = urllib.request.Request(
+        base + path,
+        data=body,
+        headers=headers or {},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def meta_payload(msg_id, sender, text=None, msg_type="text", extra=None):
+    msg = {
+        "from": sender,
+        "id": msg_id,
+        "timestamp": "1764930000",
+        "type": msg_type,
+    }
+    if msg_type == "text":
+        msg["text"] = {"body": text or ""}
+    elif msg_type == "interactive":
+        msg["interactive"] = {"type": "button_reply", "button_reply": {"id": "btn1", "title": text or ""}}
+    elif extra:
+        msg.update(extra)
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [{
+            "id": "1234567890",
+            "changes": [{
+                "value": {
+                    "messaging_product": "whatsapp",
+                    "metadata": {"display_phone_number": "5511999999999",
+                                 "phone_number_id": "123456789"},
+                    "messages": [msg],
+                },
+                "field": "messages",
+            }],
+        }],
+    }
+
+
+def post_webhook(base, payload, signature=None):
+    raw = json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"}
+    headers["X-Hub-Signature-256"] = signature if signature is not None else sign(raw)
+    return http(base, "POST", "/webhook", body=raw, headers=headers)
+
+
+def read_mock_log(path: Path):
+    if not path.exists():
+        return []
+    return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+
+def wait_up(base):
+    for _ in range(50):
+        try:
+            status, _ = http(base, "GET", "/health")
+            if status == 200:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.1)
+    return False
+
+
+def start_server(port, mock_log, knowledge_path=None, log_file=None,
+                   trainer_token=None, training_path=None, rate_limit="5"):
+    env = dict(os.environ)
+    env.update({
+        "PORT": str(port),
+        "WHATSAPP_VERIFY_TOKEN": VERIFY_TOKEN,
+        "WHATSAPP_APP_SECRET": APP_SECRET,
+        "WHATSAPP_PHONE_NUMBER_ID": "123456789",
+        "WHATSAPP_ACCESS_TOKEN": "test_token",
+        "WHATSAPP_BUSINESS_ACCOUNT_ID": "987654321",
+        "MOCK_SEND": "1",
+        "MOCK_SEND_LOG": str(mock_log),
+        "RATE_LIMIT_PER_MINUTE": rate_limit,
+    })
+    if knowledge_path:
+        env["KNOWLEDGE_PATH"] = str(knowledge_path)
+    if log_file:
+        env["LOG_FILE"] = str(log_file)
+    if trainer_token is not None:
+        env["TRAINER_TOKEN"] = trainer_token
+    if training_path:
+        env["TRAINING_PATH"] = str(training_path)
+    proc = subprocess.Popen(
+        [sys.executable, str(SERVER)],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    return proc
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        mock_log = tmp / "mock_sent.jsonl"
+        log_file = tmp / "whatsapp-agent.log"
+
+        proc = start_server(PORT, mock_log, log_file=log_file)
+        try:
+            # 1. Health
+            up = wait_up(BASE_URL)
+            check("GET /health responde 200", up)
+            if not up:
+                print(proc.stdout.read() if proc.stdout else "")
+                return 1
+            status, body = http(BASE_URL, "GET", "/health")
+            health = json.loads(body)
+            check("GET /health informa secoes da base de conhecimento",
+                  health.get("knowledge_sections", 0) > 0,
+                  f"(health={health})")
+            check("GET /health mostra secoes preenchidas do Radar Imobiliário",
+                  health.get("knowledge_sections_filled", 0) > 0,
+                  f"(health={health})")
+
+            # 2. Verificacao do webhook
+            status, body = http(BASE_URL, "GET", f"/webhook?hub.mode=subscribe&hub.verify_token={VERIFY_TOKEN}&hub.challenge=CHALLENGE123")
+            check("GET /webhook com token correto devolve challenge", status == 200 and body == b"CHALLENGE123", f"(status={status}, body={body!r})")
+            status, _ = http(BASE_URL, "GET", "/webhook?hub.mode=subscribe&hub.verify_token=errado&hub.challenge=CHALLENGE123")
+            check("GET /webhook com token errado devolve 403", status == 403, f"(status={status})")
+
+            # 3. Texto normal -> placeholder
+            status, body = post_webhook(BASE_URL, meta_payload("wamid.MSG1", "5511988887777", "Preciso de ajuda, por favor"))
+            sent = read_mock_log(mock_log)
+            check("POST texto normal responde 200", status == 200, f"(status={status})")
+            check("POST texto normal gera 1 envio mock para o remetente",
+                  len(sent) == 1 and sent[0]["to"] == "5511988887777",
+                  f"(sent={sent})")
+            check("Resposta placeholder nao inventa dados do negocio",
+                  "versao inicial" in sent[0]["body"] if sent else False)
+
+            # 4. Handoff
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.MSG2", "5511988887777", "Quero falar com um humano"))
+            sent = read_mock_log(mock_log)
+            check("Pedido de humano gera resposta de handoff",
+                  len(sent) == 2 and "atendente humano" in sent[1]["body"], f"(sent={sent})")
+
+            # 5. Duplicata ignorada
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.MSG1", "5511988887777", "Preciso de ajuda, por favor"))
+            sent = read_mock_log(mock_log)
+            check("Mensagem duplicada (mesmo id) nao gera novo envio", len(sent) == 2, f"(len={len(sent)})")
+
+            # 6. Status-only ignorado
+            status_payload = {"object": "whatsapp_business_account", "entry": [{"id": "1", "changes": [{
+                "value": {"messaging_product": "whatsapp",
+                          "statuses": [{"id": "wamid.MSG1", "status": "delivered"}]},
+                "field": "messages"}]}]}
+            status, _ = post_webhook(BASE_URL, status_payload)
+            sent = read_mock_log(mock_log)
+            check("Payload so com status nao gera envio", status == 200 and len(sent) == 2, f"(status={status}, len={len(sent)})")
+
+            # 7. Assinatura invalida -> 401
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.MSG3", "5511988887777", "teste"), signature="sha256=0000invalida")
+            check("Assinatura invalida devolve 401", status == 401, f"(status={status})")
+            sent = read_mock_log(mock_log)
+            check("Assinatura invalida nao gera envio", len(sent) == 2, f"(len={len(sent)})")
+
+            # 8. Horario do Radar Imobiliário -> sempre aberto (24h)
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.MSG4", "5511988887777", "Qual o horario de atendimento?"))
+            sent = read_mock_log(mock_log)
+            check("Horario do Radar Imobiliário responde 'sempre aberto'",
+                  len(sent) == 3 and "sempre aberto" in sent[2]["body"], f"(sent={sent})")
+            check("Resposta nunca mostra [PREENCHER] ao cliente",
+                  "[PREENCHER" not in sent[2]["body"] if len(sent) == 3 else False)
+
+            # 9. Midia: imagem e audio -> resposta de midia
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.MEDIA1", "5511988887777", msg_type="image", extra={"image": {"id": "img1"}}))
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.MEDIA2", "5511988887777", msg_type="audio", extra={"audio": {"id": "aud1"}}))
+            sent = read_mock_log(mock_log)
+            check("Imagem e audio geram resposta pedindo texto",
+                  len(sent) == 5 and all("por texto" in s["body"] for s in sent[3:5]),
+                  f"(sent={sent})")
+
+            # 10. Reacao ignorada
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.REACT1", "5511988887777", msg_type="reaction", extra={"reaction": {"emoji": "👍"}}))
+            sent = read_mock_log(mock_log)
+            check("Reacao (emoji) nao gera resposta", len(sent) == 5, f"(len={len(sent)})")
+
+            # 11. Interativo (botao) com pedido de humano -> handoff
+            # Usa remetente novo para nao bater no rate limit do remetente anterior.
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.INT1", "5511977776666", "Quero falar com um humano", msg_type="interactive"))
+            sent = read_mock_log(mock_log)
+            check("Botao interativo 'falar com humano' gera handoff",
+                  len(sent) == 6 and "atendente humano" in sent[5]["body"], f"(sent={sent})")
+
+            # 12. Rate limit (5/min): 7 mensagens de um remetente novo -> so 5 respostas
+            for i in range(7):
+                post_webhook(BASE_URL, meta_payload(f"wamid.RATE{i}", "5511966665555", f"mensagem {i}"))
+            sent = read_mock_log(mock_log)
+            from_sender = [s for s in sent if s["to"] == "5511966665555"]
+            check("Rate limit: 7 mensagens rapidas geram no maximo 5 respostas",
+                  len(from_sender) == 5, f"(enviadas para o remetente={len(from_sender)})")
+
+            # 13. Log em arquivo
+            check("Arquivo de log e criado e registra mensagens recebidas",
+                  log_file.exists() and "Incoming from" in log_file.read_text(encoding="utf-8"),
+                  f"(log existe={log_file.exists()})")
+
+            # 14. Triagem imobiliária: poucos detalhes -> perguntas de qualificação
+            # Remetentes novos, para não bater no rate limit do remetente anterior.
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.TRI1", "5511933332222", "Quero um apartamento"))
+            sent = read_mock_log(mock_log)
+            triage_body = (sent[-1]["body"] if sent else "").lower()
+            check("Triagem: 'Quero um apartamento' faz as perguntas de qualificação em uma só mensagem",
+                  all(s in triage_body for s in (
+                      "comprar ou alugar", "tipo de imóvel", "cidade/bairro",
+                      "quantos quartos", "faixa de orçamento", "corretor",
+                  )), f"(body={triage_body!r})")
+
+            # 15. Triagem com detalhes -> resumo + corretor, sem inventar imóveis/preços
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.TRI2", "5511922221111", "Quero comprar uma casa em São Paulo"))
+            sent = read_mock_log(mock_log)
+            summary_body = sent[-1]["body"] if sent else ""
+            check("Triagem com detalhes resume o entendido e direciona ao corretor, sem inventar preço",
+                  all(s in summary_body for s in ("comprar", "casa", "São Paulo", "corretor"))
+                  and "R$" not in summary_body,
+                  f"(body={summary_body!r})")
+
+            # 16. Preço -> a negociar
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.TRI3", "5511911110000", "Qual é o preço dos imóveis?"))
+            sent = read_mock_log(mock_log)
+            check("Pergunta de preço responde 'a negociar'",
+                  sent and "a negociar" in sent[-1]["body"], f"(sent={sent})")
+
+            # 17. Horário (remetente novo) -> sempre aberto
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.TRI4", "5511900009999", "Vocês atendem a que horas?"))
+            sent = read_mock_log(mock_log)
+            check("Pergunta de horário responde 'sempre aberto'",
+                  sent and "sempre aberto" in sent[-1]["body"], f"(sent={sent})")
+
+            # 18. Demo (DEMO.md) — mesmas 3 conversas, com remetentes novos
+            # (a) comprar casa: 1 detalhe -> perguntas; depois detalhes -> resumo
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-A1", "5511888880001", "Quero uma casa"))
+            sent = read_mock_log(mock_log)
+            check("Demo (a): 'Quero uma casa' faz as perguntas de qualificação",
+                  sent and all(s in sent[-1]["body"].lower() for s in ("comprar ou alugar", "quantos quartos")),
+                  f"(sent={sent})")
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-A2", "5511888880001", "Quero comprar em São Paulo, 3 quartos"))
+            sent = read_mock_log(mock_log)
+            check("Demo (a): detalhes resumem só o dito e direcionam ao corretor",
+                  sent and all(s in sent[-1]["body"] for s in ("comprar", "São Paulo", "3 quartos", "corretor")),
+                  f"(sent={sent})")
+            # (b) alugar apartamento, com orçamento do cliente
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-B1", "5511888880002", "Quero alugar um apartamento"))
+            sent = read_mock_log(mock_log)
+            check("Demo (b): 'Quero alugar um apartamento' resume alugar + apartamento",
+                  sent and all(s in sent[-1]["body"] for s in ("alugar", "apartamento", "corretor")),
+                  f"(sent={sent})")
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-B2", "5511888880002", "Quero alugar um apartamento de 2 quartos até R$ 2.500"))
+            sent = read_mock_log(mock_log)
+            check("Demo (b): orçamento do cliente é repetido, sem inventar preço de imóvel",
+                  sent and all(s in sent[-1]["body"] for s in ("2 quartos", "R$ 2.500", "corretor")),
+                  f"(sent={sent})")
+            # (c) preço -> horário -> corretor
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-C1", "5511888880003", "Qual é o preço dos imóveis?"))
+            sent = read_mock_log(mock_log)
+            check("Demo (c): preço responde 'a negociar'",
+                  sent and "a negociar" in sent[-1]["body"], f"(sent={sent})")
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-C2", "5511888880003", "Vocês atendem a que horas?"))
+            sent = read_mock_log(mock_log)
+            check("Demo (c): horário responde 'sempre aberto'",
+                  sent and "sempre aberto" in sent[-1]["body"], f"(sent={sent})")
+            status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-C3", "5511888880003", "Quero falar com um corretor"))
+            sent = read_mock_log(mock_log)
+            check("Demo (c): pedir corretor gera handoff para corretor do Radar Imobiliário",
+                  sent and "corretor do Radar Imobiliário" in sent[-1]["body"] and "atendente humano" in sent[-1]["body"],
+                  f"(sent={sent})")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+        # --- Segundo servidor: knowledge.md preenchido ---
+        filled_knowledge = tmp / "knowledge-filled.md"
+        filled_knowledge.write_text(
+            "## Saudação\n\nOlá! Aqui é o atendimento da Empresa Teste. Como posso ajudar?\n\n"
+            "## Horário de atendimento\n\nSegunda a sexta, das 9h às 18h.\n\n"
+            "## Perguntas frequentes\n\n"
+            "Q: Vocês atendem no fim de semana?\n"
+            "A: Não, só em dias úteis.\n",
+            encoding="utf-8",
+        )
+        mock_log2 = tmp / "mock_sent2.jsonl"
+        proc2 = start_server(PORT_FILLED, mock_log2, knowledge_path=filled_knowledge)
+        try:
+            up = wait_up(BASE_URL_FILLED)
+            check("Segundo servidor (knowledge preenchido) sobe", up)
+            if up:
+                status, _ = post_webhook(BASE_URL_FILLED, meta_payload("wamid.F1", "5511955554444", "Ola"))
+                sent2 = read_mock_log(mock_log2)
+                check("Saudacao preenchida e devolvida ao cliente",
+                      len(sent2) == 1 and "Empresa Teste" in sent2[0]["body"], f"(sent={sent2})")
+
+                status, _ = post_webhook(BASE_URL_FILLED, meta_payload("wamid.F2", "5511955554444", "Qual o horario de atendimento?"))
+                sent2 = read_mock_log(mock_log2)
+                check("Horario preenchido e devolvido ao cliente",
+                      len(sent2) == 2 and "9h às 18h" in sent2[1]["body"], f"(sent={sent2})")
+
+                status, _ = post_webhook(BASE_URL_FILLED, meta_payload("wamid.F3", "5511955554444", "Voces atendem no fim de semana?"))
+                sent2 = read_mock_log(mock_log2)
+                check("FAQ preenchido e respondido com a resposta cadastrada",
+                      len(sent2) == 3 and "só em dias úteis" in sent2[2]["body"], f"(sent={sent2})")
+        finally:
+            proc2.terminate()
+            try:
+                proc2.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc2.kill()
+
+        # --- Terceiro servidor: modo treino ---
+        training_path = tmp / "training.json"
+        mock_log3 = tmp / "mock_sent3.jsonl"
+        proc3 = start_server(PORT_TRAINER, mock_log3, trainer_token="treino_token_teste",
+                             training_path=training_path, rate_limit="50")
+        try:
+            up = wait_up(BASE_URL_TRAINER)
+            check("Terceiro servidor (modo treino) sobe", up)
+            if up:
+                # 19. Nao-treinador nao salva treino
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR0", "5511999998888", "treinar: pergunta secreta | resposta secreta"))
+                sent3 = read_mock_log(mock_log3)
+                check("Nao-treinador nao salva treino (resposta normal, sem revelar comandos)",
+                      len(sent3) == 1 and "Treino salvo" not in sent3[0]["body"]
+                      and "treinar" not in sent3[0]["body"].lower(),
+                      f"(sent={sent3})")
+                saved = json.loads(training_path.read_text(encoding="utf-8")) if training_path.exists() else {"pairs": []}
+                check("Tentativa de nao-treinador nao grava nada em training.json",
+                      saved.get("pairs", []) == [], f"(training={saved})")
+
+                # 20. Treinador salva par
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR1", TRAINER, "treinar: Qual é o preço dos imóveis? | Preço de treino: R$ 100."))
+                sent3 = read_mock_log(mock_log3)
+                check("Treinador salva par (confirma o que foi salvo)",
+                      len(sent3) == 2 and "Treino salvo" in sent3[1]["body"]
+                      and "Preço de treino" in sent3[1]["body"],
+                      f"(sent={sent3})")
+
+                # 21. Par treinado sobrescreve knowledge.md
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR2", "5511888887777", "Qual é o preço dos imóveis?"))
+                sent3 = read_mock_log(mock_log3)
+                check("Par treinado sobrescreve a resposta de knowledge.md",
+                      len(sent3) == 3 and sent3[2]["body"] == "Preço de treino: R$ 100.",
+                      f"(sent={sent3})")
+
+                # 22. Listar
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR3", TRAINER, "treinar listar"))
+                sent3 = read_mock_log(mock_log3)
+                check("Treinador lista treinos salvos numerados",
+                      len(sent3) == 4 and "1." in sent3[3]["body"]
+                      and "Preço de treino" in sent3[3]["body"],
+                      f"(sent={sent3})")
+
+                # 23. Simular
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR4", TRAINER, "treinar simular: Qual o horário de atendimento?"))
+                sent3 = read_mock_log(mock_log3)
+                check("Simular responde com prefixo [SIMULACAO] e a resposta normal do agente",
+                      len(sent3) == 5 and sent3[4]["body"].startswith("[SIMULACAO]")
+                      and "sempre aberto" in sent3[4]["body"],
+                      f"(sent={sent3})")
+
+                # 24. Ajuda
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR5", TRAINER, "treinar"))
+                sent3 = read_mock_log(mock_log3)
+                check("'treinar' sozinho mostra a ajuda com os comandos",
+                      len(sent3) == 6 and "treinar listar" in sent3[5]["body"]
+                      and "aprender" in sent3[5]["body"],
+                      f"(sent={sent3})")
+
+                # 25. Formato invalido (sem "|")
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR6", TRAINER, "treinar: pergunta sem barra"))
+                sent3 = read_mock_log(mock_log3)
+                check("'treinar:' sem '|' explica o formato",
+                      len(sent3) == 7 and "treinar: pergunta | resposta" in sent3[6]["body"],
+                      f"(sent={sent3})")
+
+                # 26. Apagar + lista vazia
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR7", TRAINER, "treinar apagar 1"))
+                sent3 = read_mock_log(mock_log3)
+                check("'treinar apagar 1' remove o par e confirma",
+                      len(sent3) == 8 and "apagado" in sent3[7]["body"],
+                      f"(sent={sent3})")
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR8", TRAINER, "treinar listar"))
+                sent3 = read_mock_log(mock_log3)
+                check("Lista vazia apos apagar responde 'Nenhum treino salvo ainda.'",
+                      len(sent3) == 9 and "Nenhum treino salvo ainda." in sent3[8]["body"],
+                      f"(sent={sent3})")
+
+                # 27. Apagar numero inexistente
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR9", TRAINER, "treinar apagar 99"))
+                sent3 = read_mock_log(mock_log3)
+                check("'treinar apagar 99' avisa que o numero nao existe",
+                      len(sent3) == 10 and "Não existe o treino número 99" in sent3[9]["body"],
+                      f"(sent={sent3})")
+
+                # 28. Aprender: dica salva e usada como ultimo recurso
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR10", TRAINER, "aprender: A escritura do imóvel fica pronta em até trinta dias."))
+                sent3 = read_mock_log(mock_log3)
+                check("'aprender:' salva a dica",
+                      len(sent3) == 11 and "Dica salva" in sent3[10]["body"],
+                      f"(sent={sent3})")
+                status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR11", "5511777776666", "Em quanto tempo fica pronta a escritura?"))
+                sent3 = read_mock_log(mock_log3)
+                check("Dica salva responde quando nenhuma outra regra casa",
+                      len(sent3) == 12 and "escritura" in sent3[11]["body"]
+                      and "trinta dias" in sent3[11]["body"],
+                      f"(sent={sent3})")
+
+                # 29. Pagina /treino: 403 sem token, 200 com token
+                status, _ = http(BASE_URL_TRAINER, "GET", "/treino")
+                check("GET /treino sem token devolve 403", status == 403, f"(status={status})")
+                status, body = http(BASE_URL_TRAINER, "GET", "/treino?token=treino_token_teste")
+                check("GET /treino com token devolve 200 e mostra a pagina de treino",
+                      status == 200 and b"Treino do agente" in body and b"Simular resposta" in body,
+                      f"(status={status})")
+
+                # 30. POST /treino: add e simulate
+                form_body = urllib.parse.urlencode(
+                    {"action": "add", "q": "Pergunta da web?", "a": "Resposta da web."}).encode()
+                status, body = http(BASE_URL_TRAINER, "POST", "/treino?token=treino_token_teste",
+                                    body=form_body,
+                                    headers={"Content-Type": "application/x-www-form-urlencoded"})
+                check("POST /treino action=add salva o par (pagina volta com o par listado)",
+                      status == 200 and "Pergunta da web?" in body.decode("utf-8", "replace"),
+                      f"(status={status})")
+                form_body = urllib.parse.urlencode(
+                    {"action": "simulate", "text": "Qual o horário de atendimento?"}).encode()
+                status, body = http(BASE_URL_TRAINER, "POST", "/treino?token=treino_token_teste",
+                                    body=form_body,
+                                    headers={"Content-Type": "application/x-www-form-urlencoded"})
+                sim = json.loads(body) if body else {}
+                check("POST /treino action=simulate devolve a resposta como JSON",
+                      status == 200 and sim.get("reply", "").startswith("[SIMULACAO]")
+                      and "sempre aberto" in sim.get("reply", ""),
+                      f"(status={status}, body={body!r})")
+
+                # 31. POST /treino sem token
+                status, _ = http(BASE_URL_TRAINER, "POST", "/treino",
+                                 body=form_body,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+                check("POST /treino sem token devolve 403", status == 403, f"(status={status})")
+        finally:
+            proc3.terminate()
+            try:
+                proc3.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc3.kill()
+
+    print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
+    if FAIL:
+        print("Falhas:", ", ".join(FAIL))
+        return 1
+    print("Todos os testes passaram.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

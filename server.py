@@ -17,6 +17,11 @@ Variaveis de ambiente (ver .env.example):
     WHATSAPP_APP_SECRET            App Secret (App settings -> Basic). Usado p/ validar assinatura.
     WHATSAPP_BUSINESS_ACCOUNT_ID   ID da conta do WhatsApp Business (WABA / Messaging account)
     KNOWLEDGE_PATH                 Caminho de knowledge.md (padrao: knowledge.md ao lado deste arquivo)
+    TRAINING_PATH                  Caminho de training.json (padrao: training.json ao lado deste arquivo)
+    TRAINER_PHONE                  Numero do treinador (so digitos, padrao: 559496642519).
+                                   Somente mensagens desse numero usam os comandos de treino.
+    TRAINER_TOKEN                  Senha da pagina de treino /treino?token=<TRAINER_TOKEN>.
+                                   Sem ele, a pagina devolve 403.
     LOG_FILE                       Arquivo de log (padrao: whatsapp-agent.log ao lado deste arquivo)
     LOG_LEVEL                      INFO, DEBUG, WARNING... (padrao: INFO)
     RATE_LIMIT_PER_MINUTE          Max. de mensagens respondidas por remetente/minuto (padrao: 20)
@@ -39,6 +44,7 @@ Base de conhecimento:
 """
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -49,7 +55,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, build_opener
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -83,6 +89,9 @@ MOCK_SEND = os.environ.get("MOCK_SEND", "") == "1"
 MOCK_SEND_LOG = Path(os.environ.get("MOCK_SEND_LOG", str(BASE_DIR / "mock_sent.jsonl")))
 PORT = int(os.environ.get("PORT", "8000"))
 KNOWLEDGE_PATH = Path(os.environ.get("KNOWLEDGE_PATH", str(BASE_DIR / "knowledge.md")))
+TRAINING_PATH = Path(os.environ.get("TRAINING_PATH", str(BASE_DIR / "training.json")))
+TRAINER_PHONE = os.environ.get("TRAINER_PHONE", "559496642519")
+TRAINER_TOKEN = os.environ.get("TRAINER_TOKEN", "")
 LOG_FILE = Path(os.environ.get("LOG_FILE", str(BASE_DIR / "whatsapp-agent.log")))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 try:
@@ -213,6 +222,67 @@ def _parse_faq(sections: dict) -> list:
             pairs.append((current_q, line[2:].strip()))
             current_q = None
     return pairs
+
+
+# ---------------------------------------------------------------------------
+# Treino do agente (training.json) — modo treinador
+# ---------------------------------------------------------------------------
+# Formato: {"pairs": [{"q": "...", "a": "..."}], "notes": ["..."]}.
+# "pairs" sao perguntas/respostas ensinadas pelo dono; "notes" sao dicas
+# livres salvas com "aprender:". Um arquivo antigo em formato de lista
+# ([{"q": ..., "a": ...}]) e lido como pares.
+
+_training_cache = {"mtime": None, "data": None}
+
+
+def load_training(path: Path = TRAINING_PATH) -> dict:
+    """Le training.json e devolve {"pairs": [...], "notes": [...]}.
+    Rele o arquivo quando ele muda no disco (mesmo cache por mtime de
+    load_knowledge). Arquivo ausente ou invalido = treino vazio."""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return {"pairs": [], "notes": []}
+    if _training_cache["mtime"] == mtime and _training_cache["data"] is not None:
+        return _training_cache["data"]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        log.warning("training.json invalido em %s — ignorando", path)
+        return {"pairs": [], "notes": []}
+    if isinstance(raw, list):
+        data = {"pairs": [{"q": str(p.get("q", "")), "a": str(p.get("a", ""))}
+                          for p in raw if isinstance(p, dict)],
+                "notes": []}
+    elif isinstance(raw, dict):
+        pairs = raw.get("pairs") or []
+        notes = raw.get("notes") or []
+        data = {"pairs": [{"q": str(p.get("q", "")), "a": str(p.get("a", ""))}
+                          for p in pairs if isinstance(p, dict)],
+                "notes": [str(n) for n in notes if isinstance(n, str)]}
+    else:
+        data = {"pairs": [], "notes": []}
+    _training_cache["mtime"] = mtime
+    _training_cache["data"] = data
+    return data
+
+
+def save_training(data: dict, path: Path = TRAINING_PATH) -> None:
+    """Grava training.json (escrita atomica via arquivo temporario)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(path)
+    _training_cache["mtime"] = path.stat().st_mtime
+    _training_cache["data"] = data
+
+
+def _matching_words(text: str, reference: str) -> int:
+    """Quantas palavras de 4+ letras de `reference` aparecem em `text`
+    (normalizadas, comparacao por substring — mesmo estilo do FAQ)."""
+    ref_words = [w for w in re.findall(r"[a-z0-9]+", _normalize(reference)) if len(w) >= 4]
+    incoming = _normalize(text)
+    return sum(1 for w in ref_words if w in incoming)
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +467,12 @@ def agent_reply(incoming_text: str) -> str:
         log.warning("HUMAN_HANDOFF needed — sender asked for a human: %r", incoming_text)
         return HANDOFF_REPLY
 
+    # Treinos do dono (training.json) valem mais que knowledge.md.
+    training = load_training()
+    for pair in training["pairs"]:
+        if pair["q"] and _matching_words(incoming_text, pair["q"]) >= 2:
+            return pair["a"]
+
     sections = load_knowledge()
     normalized = _normalize(incoming_text)
 
@@ -427,7 +503,125 @@ def agent_reply(incoming_text: str) -> str:
                 return answer
             return _not_configured("essa resposta")
 
+    # Dicas salvas com "aprender:": ultimo recurso, quando nenhuma outra
+    # regra respondeu — a dica casa com 2+ palavras de 4+ letras.
+    for note in training["notes"]:
+        if _matching_words(incoming_text, note) >= 2:
+            return note
+
     return PLACEHOLDER_REPLY
+
+
+# ---------------------------------------------------------------------------
+# Comandos do treinador (somente do TRAINER_PHONE, via WhatsApp)
+# ---------------------------------------------------------------------------
+# Mensagens de qualquer outro remetente que comecem com "treinar" ou
+# "aprender" caem no fluxo normal de cliente — os comandos nunca sao
+# revelados a clientes.
+
+TRAINER_HELP = (
+    "Modo treino do Radar Imobiliário. Comandos:\n"
+    "• treinar: pergunta | resposta — salva uma resposta para a pergunta\n"
+    "• treinar listar — lista os treinos salvos\n"
+    "• treinar apagar N — apaga o treino número N\n"
+    "• treinar simular: mensagem — mostra como o agente responderia a um cliente\n"
+    "• aprender: texto — salva uma dica que o agente usa quando não souber responder\n"
+    "• treinar — mostra esta ajuda"
+)
+
+
+def _is_trainer_command(text: str) -> bool:
+    """True se a mensagem parece um comando de treino (só vale para o
+    treinador — a checagem do remetente é feita em process_webhook_payload)."""
+    n = _normalize(text).strip()
+    return (
+        n == "treinar"
+        or n.startswith("treinar ")
+        or n.startswith("treinar:")
+        or n.startswith("aprender:")
+    )
+
+
+def handle_trainer_command(text: str) -> str:
+    """Executa um comando de treino e devolve a resposta de texto."""
+    stripped = text.strip()
+    n = _normalize(stripped)
+
+    if n == "treinar":
+        return TRAINER_HELP
+
+    if re.match(r"(?i)^treinar\s+listar\s*$", stripped):
+        pairs = load_training()["pairs"]
+        if not pairs:
+            return "Nenhum treino salvo ainda."
+        lines = []
+        for i, pair in enumerate(pairs, 1):
+            answer = pair["a"]
+            if len(answer) > 80:
+                answer = answer[:77] + "..."
+            lines.append(f"{i}. {pair['q']} -> {answer}")
+        return "Treinos salvos:\n" + "\n".join(lines)
+
+    m = re.match(r"(?i)^treinar\s+apagar\s+(\S+)\s*$", stripped)
+    if m:
+        data = load_training()
+        try:
+            idx = int(m.group(1))
+        except ValueError:
+            return (
+                f"Número inválido: {m.group(1)}. "
+                "Use 'treinar apagar N' com o número do treino "
+                "(veja 'treinar listar')."
+            )
+        if 1 <= idx <= len(data["pairs"]):
+            removed = data["pairs"].pop(idx - 1)
+            save_training(data)
+            return f"Treino {idx} apagado: '{removed['q']}'."
+        return (
+            f"Não existe o treino número {idx}. "
+            "Use 'treinar listar' para ver os treinos salvos."
+        )
+    if n.startswith("treinar apagar"):
+        return "Use: treinar apagar N — com o número do treino (veja 'treinar listar')."
+
+    m = re.match(r"(?i)^treinar\s+simular\s*:\s*(.+)$", stripped, re.DOTALL)
+    if m:
+        return "[SIMULACAO] " + agent_reply(m.group(1).strip())
+
+    m = re.match(r"(?i)^treinar\s*:\s*(.*)$", stripped, re.DOTALL)
+    if m:
+        rest = m.group(1).strip()
+        if "|" not in rest:
+            return (
+                "Formato inválido. Use: treinar: pergunta | resposta\n"
+                "Exemplo: treinar: Vocês atendem sábado? | Sim, atendemos aos sábados de manhã."
+            )
+        q, a = rest.split("|", 1)
+        q, a = q.strip(), a.strip()
+        if not q or not a:
+            return (
+                "Formato inválido: a pergunta e a resposta não podem estar vazias. "
+                "Use: treinar: pergunta | resposta"
+            )
+        data = load_training()
+        data["pairs"].append({"q": q, "a": a})
+        save_training(data)
+        return f"Treino salvo: quando perguntarem '{q}' vou responder '{a}'."
+
+    m = re.match(r"(?i)^aprender\s*:\s*(.+)$", stripped, re.DOTALL)
+    if m:
+        note = m.group(1).strip()
+        if not note:
+            return "Formato inválido. Use: aprender: texto da dica"
+        data = load_training()
+        data["notes"].append(note)
+        save_training(data)
+        return (
+            "Dica salva: vou usar essa informação quando não souber responder. "
+            f"({len(data['notes'])} dicas salvas)"
+        )
+
+    return TRAINER_HELP
 
 
 # ---------------------------------------------------------------------------
@@ -551,7 +745,11 @@ def process_webhook_payload(payload: dict) -> int:
                 else:
                     text = _extract_text(msg)
                     log.info("Incoming from %s (id=%s, type=%s): %r", sender, msg_id, msg_type, text)
-                    reply = agent_reply(text) if text else PLACEHOLDER_REPLY
+                    if sender == TRAINER_PHONE and _is_trainer_command(text):
+                        # Comando de treino: nunca passa pela triagem/fluxo de cliente.
+                        reply = handle_trainer_command(text)
+                    else:
+                        reply = agent_reply(text) if text else PLACEHOLDER_REPLY
 
                 try:
                     send_whatsapp_message(to=sender, body=reply)
@@ -559,6 +757,80 @@ def process_webhook_payload(payload: dict) -> int:
                 except Exception:
                     log.exception("Failed to send reply to %s", sender)
     return replied
+
+
+# ---------------------------------------------------------------------------
+# Pagina de treino na web (GET/POST /treino)
+# ---------------------------------------------------------------------------
+# Protegida por TRAINER_TOKEN: a pagina so abre com
+# /treino?token=<TRAINER_TOKEN>. Sem o token (ou com token errado),
+# devolve 403. Funciona mesmo com o WhatsApp bloqueado, porque nao
+# depende da entrega de webhooks da Meta.
+
+def _treino_token_ok(query: dict) -> bool:
+    token = (query.get("token", [""]) or [""])[0]
+    return bool(TRAINER_TOKEN) and hmac.compare_digest(token, TRAINER_TOKEN)
+
+
+def _treino_page(token: str) -> str:
+    """Pagina de treino do agente: adicionar par, listar/apagar pares,
+    ver dicas e simular uma resposta."""
+    data = load_training()
+    token_q = quote(token, safe="")
+    items = []
+    for i, pair in enumerate(data["pairs"], 1):
+        items.append(
+            "<li>"
+            f"<b>{html.escape(pair['q'])}</b> &rarr; {html.escape(pair['a'])} "
+            f'<form method="post" action="/treino?token={token_q}" style="display:inline">'
+            '<input type="hidden" name="action" value="delete">'
+            f'<input type="hidden" name="index" value="{i}">'
+            '<button type="submit">Apagar</button>'
+            "</form></li>"
+        )
+    pairs_html = "<ol>" + "".join(items) + "</ol>" if items else "<p>Nenhum treino salvo ainda.</p>"
+    notes_html = ""
+    if data["notes"]:
+        notes_html = "<h2>Dicas (aprender:)</h2><ul>" + "".join(
+            f"<li>{html.escape(n)}</li>" for n in data["notes"]) + "</ul>"
+    return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><title>Treino do agente — Radar Imobiliário</title></head>
+<body>
+<h1>Treino do agente — Radar Imobiliário</h1>
+<p>Ensine respostas ao agente. O que você salvar aqui vale mais que a base de conhecimento.</p>
+<h2>Adicionar treino</h2>
+<form method="post" action="/treino?token={token_q}">
+<input type="hidden" name="action" value="add">
+<label>Pergunta do cliente:<br><input type="text" name="q" size="60" required></label><br>
+<label>Resposta do agente:<br><input type="text" name="a" size="60" required></label><br>
+<button type="submit">Salvar treino</button>
+</form>
+<h2>Treinos salvos</h2>
+{pairs_html}
+{notes_html}
+<h2>Simular resposta</h2>
+<form id="sim-form">
+<label>Mensagem de um cliente:<br><input type="text" id="sim-text" size="60" required></label><br>
+<button type="submit">Simular</button>
+</form>
+<p id="sim-result"></p>
+<script>
+const TOKEN = {json.dumps(token)};
+document.getElementById("sim-form").addEventListener("submit", async (e) => {{
+  e.preventDefault();
+  const text = document.getElementById("sim-text").value;
+  const res = await fetch("/treino?token=" + encodeURIComponent(TOKEN), {{
+    method: "POST",
+    headers: {{"Content-Type": "application/x-www-form-urlencoded"}},
+    body: new URLSearchParams({{action: "simulate", text: text}})
+  }});
+  const data = await res.json();
+  document.getElementById("sim-result").textContent = data.reply || data.error || "Erro ao simular.";
+}});
+</script>
+</body>
+</html>"""
 
 
 # ---------------------------------------------------------------------------
@@ -598,10 +870,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html_string(self, status: int, html_text: str) -> None:
+        body = html_text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _redirect(self, location: str) -> None:
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in ("/privacidade", "/termos"):
             self._send_html(200, "privacidade.html" if parsed.path == "/privacidade" else "termos.html")
+            return
+        if parsed.path == "/treino":
+            qs = parse_qs(parsed.query)
+            if not _treino_token_ok(qs):
+                self._send_text(403, "Acesso negado — token inválido.")
+                return
+            self._send_html_string(200, _treino_page(qs.get("token", [""])[0]))
             return
         if parsed.path == "/health":
             sections = load_knowledge()
@@ -637,6 +930,49 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/treino":
+            qs = parse_qs(parsed.query)
+            if not _treino_token_ok(qs):
+                self._send_text(403, "Acesso negado — token inválido.")
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            form = parse_qs(raw.decode("utf-8", "replace"))
+            action = (form.get("action", [""])[0] or "").strip()
+            token = qs.get("token", [""])[0]
+            if action == "add":
+                q = (form.get("q", [""])[0] or "").strip()
+                a = (form.get("a", [""])[0] or "").strip()
+                if not q or not a:
+                    self._send_text(400, "Pergunta e resposta não podem estar vazias.")
+                    return
+                data = load_training()
+                data["pairs"].append({"q": q, "a": a})
+                save_training(data)
+                self._redirect(f"/treino?token={quote(token, safe='')}")
+                return
+            if action == "delete":
+                try:
+                    idx = int((form.get("index", [""])[0] or "").strip())
+                except ValueError:
+                    self._send_text(400, "Índice inválido.")
+                    return
+                data = load_training()
+                if 1 <= idx <= len(data["pairs"]):
+                    data["pairs"].pop(idx - 1)
+                    save_training(data)
+                self._redirect(f"/treino?token={quote(token, safe='')}")
+                return
+            if action == "simulate":
+                text = (form.get("text", [""])[0] or "").strip()
+                if not text:
+                    self._send_json(400, {"error": "Texto vazio."})
+                    return
+                self._send_json(200, {"reply": "[SIMULACAO] " + agent_reply(text)})
+                return
+            self._send_text(400, "Ação inválida.")
+            return
+
         if parsed.path != "/webhook":
             self._send_text(404, "Not found")
             return
