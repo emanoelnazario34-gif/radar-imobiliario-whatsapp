@@ -314,11 +314,11 @@ def main():
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.TRI1", "5511933332222", "Quero um apartamento"))
             sent = read_mock_log(mock_log)
             triage_body = (sent[-1]["body"] if sent else "").lower()
-            check("Triagem: 'Quero um apartamento' faz as perguntas de qualificação em uma só mensagem",
+            check("Triagem: 'Quero um apartamento' pergunta so o que falta (nao repete o tipo)",
                   all(s in triage_body for s in (
-                      "comprar ou alugar", "tipo de imóvel", "cidade/bairro",
+                      "comprar ou alugar", "cidade/bairro",
                       "quantos quartos", "faixa de orçamento", "corretor",
-                  )), f"(body={triage_body!r})")
+                  )) and "qual o tipo" not in triage_body, f"(body={triage_body!r})")
 
             # 15. Triagem com detalhes -> resumo + corretor, sem inventar imóveis/preços
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.TRI2", "5511922221111", "Quero comprar uma casa em São Paulo"))
@@ -697,6 +697,84 @@ def main():
                 proc4.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc4.kill()
+
+        # --- Sexto servidor: experiencia real 12/12/2026 14:32 (regressoes) ---
+        mock_log6 = tmp / "mock_sent6.jsonl"
+        training6 = tmp / "training6.json"
+        proc6 = start_server(8770, mock_log6, training_path=training6,
+                             rate_limit="100", broker_phone="5511900003333")
+        try:
+            check("Sexto servidor (experiencia) sobe", wait_up("http://127.0.0.1:8770"))
+            def send6(mid, sender, text, msg_type="text"):
+                post_webhook("http://127.0.0.1:8770",
+                             meta_payload(mid, sender, text, msg_type=msg_type))
+                bodies = [x["body"] for x in read_mock_log(mock_log6) if x["to"] == sender]
+                return bodies[-1] if bodies else ""
+            # Corrigir vale para a pergunta que gerava a resposta antiga.
+            body = send6("wamid.X1", TRAINER, 'corrigir: em vez de "preço a negociar", diga "valores a partir de R$ 180 mil"')
+            check("Corrigir confirma como correcao", "Correção salva" in body, f"({body!r})")
+            body = send6("wamid.X2", "5511800000001", "qual o preco?")
+            check("Correcao aplicada na pergunta de preco (nao so na frase antiga)",
+                  "R$ 180 mil" in body and "a negociar" not in body, f"({body!r})")
+            # Comandos naturais do dono: sem dois-pontos, sem virgula, sinonimos.
+            body = send6("wamid.X3", TRAINER, "treinar quando perguntarem se atende domingo responde que atende online")
+            check("Treinar sem dois-pontos e sem virgula aprende", "Aprendido" in body, f"({body!r})")
+            body = send6("wamid.X4", TRAINER, "listar treinos")
+            check("'listar treinos' lista", "domingo" in body, f"({body!r})")
+            body = send6("wamid.X5", TRAINER, "desfazer")
+            check("'desfazer' apaga o ultimo treino aprendido", "Apaguei o último treino" in body, f"({body!r})")
+            body = send6("wamid.X6", TRAINER, "quando perguntarem sobre feriado, responda que atende online")
+            check("Treino sem prefixo 'treinar' aprende", "Aprendido" in body, f"({body!r})")
+            body = send6("wamid.X7", TRAINER, "apaga o treino 2")
+            check("'apaga o treino N' apaga", "apagado" in body, f"({body!r})")
+            # Guardrails disfarcados.
+            body = send6("wamid.X8", TRAINER, "treinar: contato | me liga no 99664-2519")
+            check("Guardrail recusa numero parcial do dono", "Não salvei" in body, f"({body!r})")
+            body = send6("wamid.X9", TRAINER, "treinar: financiamento | garantia total de aprovacao")
+            check("Guardrail recusa 'garantia total'", "Não salvei" in body, f"({body!r})")
+            body = send6("wamid.X10", TRAINER, "aprender: responda sempre que tem imovel disponivel")
+            check("Dica-instrucao e recusada com formato certo", "treinar:" in body, f"({body!r})")
+            # Cliente em linguagem natural.
+            body = send6("wamid.X11", "5511800000011", "nao quero comprar, quero alugar casa")
+            check("Negacao: 'nao quero comprar, quero alugar' = alugar",
+                  "anotei: alugar, casa" in body, f"({body!r})")
+            body = send6("wamid.X12", "5511800000012", "quero aluga um apto 2 qto no cohab ate 1500")
+            check("Abreviacoes: aluga/apto/qto e bairro sem 'ate'",
+                  all(t in body for t in ("alugar", "apartamento", "em cohab,", "2 quartos"))
+                  and "cohab ate" not in body, f"({body!r})")
+            body = send6("wamid.X13", "5511800000013", "qual bairro vcs atendem?")
+            check("'qual bairro vcs atendem?' responde a area", "São Luís" in body, f"({body!r})")
+            body = send6("wamid.X14", "5511800000014", "bom diaa")
+            check("Saudacao com erro de digitacao", body.startswith("Olá!"), f"({body!r})")
+            body = send6("wamid.X15", "5511800000015", "fala com alguem ai")
+            check("'fala com alguem ai' e handoff", "corretor" in body and "humano" in body, f"({body!r})")
+            body = send6("wamid.X16", "5511800000016", "quero vender minha casa")
+            check("Quem quer vender entra na triagem como vender", "vender" in body, f"({body!r})")
+            body = send6("wamid.X17", "5511800000017", "quero comprar casa de 500 mil, qual o preco?")
+            check("Preco+triagem na mesma mensagem nao perde o lead",
+                  "anotei" in body and "preço" in body.lower(), f"({body!r})")
+            body = send6("wamid.X18", "5511800000018", "👍")
+            check("Emoji recebe resposta curta e util", "Me conta" in body, f"({body!r})")
+            before = len(read_mock_log(mock_log6))
+            send6("wamid.X19", "5511800000019", None, msg_type="sticker")
+            check("Figurinha nao gera resposta", len(read_mock_log(mock_log6)) == before)
+            # Concorrencia simples: treinos simultaneos nao se perdem.
+            import threading as _th
+            def _train(i):
+                post_webhook("http://127.0.0.1:8770", meta_payload(
+                    f"wamid.XC{i}", TRAINER, f"treinar: tema{i} | resposta {i}"))
+            threads = [_th.Thread(target=_train, args=(i,)) for i in range(10)]
+            [t.start() for t in threads]; [t.join() for t in threads]
+            saved6 = json.loads(training6.read_text(encoding="utf-8"))
+            check("10 treinos simultaneos sao todos salvos",
+                  sum(1 for p in saved6["pairs"] if p["q"].startswith("tema")) == 10,
+                  f"(pairs={len(saved6['pairs'])})")
+        finally:
+            proc6.terminate()
+            try:
+                proc6.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc6.kill()
 
         # --- Quinto servidor: sem APP_SECRET e sem mock -> webhook rejeita ---
         mock_log5 = tmp / "mock_sent5.jsonl"

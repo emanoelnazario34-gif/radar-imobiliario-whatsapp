@@ -60,6 +60,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime, timezone
 import unicodedata
@@ -285,6 +286,8 @@ def _parse_faq(sections: dict) -> list:
 # ([{"q": ..., "a": ...}]) e lido como pares.
 
 _training_cache = {"mtime": None, "data": None}
+# Serializa ler-modificar-gravar treinos (servidor e multi-thread).
+_training_lock = threading.RLock()
 
 
 def _empty_training() -> dict:
@@ -296,6 +299,9 @@ def _clean_pair(p: dict) -> dict:
         "q": str(p.get("q", "")), "a": str(p.get("a", "")),
         "id": str(p.get("id", "")), "created_at": str(p.get("created_at", "")),
         "author": str(p.get("author", "")), "version": int(p.get("version", 1) or 1),
+        # replace=True: correcao "em vez de X, diga Y" — quando a resposta
+        # padrao contiver X, o agente responde Y no lugar.
+        "replace": bool(p.get("replace", False)),
     }
 
 
@@ -370,6 +376,12 @@ HANDOFF_KEYWORDS = (
     "quero um corretor",
     "quero falar com o corretor",
     "me passa o corretor",
+    "fala com alguem",
+    "falar com uma pessoa",
+    "pessoa de verdade",
+    "chama um corretor",
+    "chamar um corretor",
+    "quero um atendente",
 )
 
 
@@ -400,7 +412,7 @@ PLACEHOLDER_REPLY = (
 # (palavras-chave normalizadas, secao em knowledge.md, rotulo para 'nao cadastrado')
 _TOPIC_RULES = [
     (("bom dia", "boa tarde", "boa noite", "ola", "oi", "hey", "hello"), "Saudação", "saudação"),
-    (("horario", "funcionamento", "abre", "fecha", "que horas"), "Horário de atendimento", "horário de atendimento"),
+    (("horario", "funcionamento", "funciona", "aberto", "abre", "fecha", "que horas"), "Horário de atendimento", "horário de atendimento"),
     (("endereco", "onde fica", "localizacao", "como chegar"), "Endereço e como chegar", "endereço"),
     (("preco", "valor", "quanto custa", "quanto e", "tabela"), "Preços e formas de pagamento", "preços"),
     (("pagamento", "pix", "cartao", "boleto", "parcela"), "Preços e formas de pagamento", "formas de pagamento"),
@@ -437,23 +449,31 @@ _PROPERTY_TYPES = [
     ("kitnet", "kitnet"),
     ("studio", "studio"),
     ("sitio", "sítio"),
+    ("casinha", "casa"),
     ("casa", "casa"),
     ("apto", "apartamento"),
+    ("ape", "apartamento"),
     ("lote", "terreno"),
     ("imoveis", "imóvel"),
     ("imovel", "imóvel"),
 ]
 
+_LOC_NAME = r"[\wÀ-ú]+(?:\s+(?:de|do|da|dos|das)\s+[\wÀ-ú]+|\s+[\wÀ-ú]+)?"
 _LOCATION_PATTERNS = [
-    r"\bno bairro\s+([\wÀ-ú]+(?:\s+[\wÀ-ú]+)?)",
-    r"\bna cidade\s+de\s+([\wÀ-ú]+(?:\s+[\wÀ-ú]+)?)",
-    r"\bcidade\s+de\s+([\wÀ-ú]+(?:\s+[\wÀ-ú]+)?)",
-    r"\bbairro\s+([\wÀ-ú]+(?:\s+[\wÀ-ú]+)?)",
-    r"\b(?:em|no|na)\s+([A-ZÀ-Ú][\wÀ-ú]+(?:\s+[A-ZÀ-Ú][\wÀ-ú]+)?)",
+    r"\bno bairro\s+(" + _LOC_NAME + r")",
+    r"\bna cidade\s+de\s+(" + _LOC_NAME + r")",
+    r"\bcidade\s+de\s+(" + _LOC_NAME + r")",
+    r"\bbairro\s+(" + _LOC_NAME + r")",
+    r"\b(?:em|no|na)\s+([A-ZÀ-Ú][\wÀ-ú]+(?:\s+(?:de|do|da|dos|das)\s+[A-ZÀ-Ú][\wÀ-ú]+|\s+[A-ZÀ-Ú][\wÀ-ú]+)?)",
     r"\bem\s+(s[aã]o\s+[\wÀ-ú]+|santa\s+[\wÀ-ú]+|santo\s+[\wÀ-ú]+)",
+    r"\b(?:no|na)\s+([a-zà-ú]{3,}(?:\s+(?:de|do|da)\s+[a-zà-ú]+)?)",
 ]
 _LOCATION_STOPWORDS = {"um", "uma", "uns", "umas", "casa", "apartamento",
-                       "terreno", "imovel", "imóvel", "breve", "geral"}
+                       "terreno", "imovel", "imóvel", "breve", "geral",
+                       "verdade", "minha", "meu", "sua", "seu", "frente",
+                       "cima", "baixo", "hora", "momento", "sabado",
+                       "sábado", "domingo", "geral", "torno", "maximo",
+                       "máximo", "minimo", "mínimo"}
 
 
 _BEDROOM_WORDS = {"um": "1", "dois": "2", "duas": "2", "tres": "3",
@@ -467,10 +487,23 @@ def _extract_triage_details(incoming_text: str) -> dict:
     normalized = _normalize(incoming_text)
     fields: dict = {}
 
-    if re.search(r"\b(comprar|compra)\b", normalized):
-        fields["intent"] = "comprar"
-    elif re.search(r"\b(alugar|aluguel)\b", normalized):
-        fields["intent"] = "alugar"
+    # Intencao: vale a ultima mencao nao negada ("nao quero comprar,
+    # quero alugar" = alugar; "na verdade quero comprar" troca a anterior).
+    intent_patterns = [
+        ("comprar", r"\b(comprar|comprando|compra|adquirir)\b"),
+        ("alugar", r"\b(alugar|alugando|aluga|aluguel|locacao|arrendar)\b"),
+        ("vender", r"\b(vender|vendendo|venda do meu|venda da minha)\b"),
+    ]
+    best_pos, best_intent = -1, None
+    for intent, pattern in intent_patterns:
+        for m in re.finditer(pattern, normalized):
+            before = normalized[max(0, m.start() - 18):m.start()]
+            if re.search(r"\bnao\s+(quero\s+|queria\s+|e\s+para\s+|e\s+pra\s+)?$", before):
+                continue
+            if m.start() > best_pos:
+                best_pos, best_intent = m.start(), intent
+    if best_intent:
+        fields["intent"] = best_intent
 
     for keyword, label in _PROPERTY_TYPES:
         if re.search(r"\b" + re.escape(keyword) + r"\b", normalized):
@@ -483,13 +516,16 @@ def _extract_triage_details(incoming_text: str) -> dict:
             location = m.group(1).strip().rstrip(".,;")
             # Corta cauda que nao e nome de lugar ("em São Paulo, 3 quartos"
             # ja para na virgula; "no bairro Cohab perto..." nao).
-            location = re.split(r"\s+(?:perto|com|de|para|que|ate|até)\s+",
+            location = re.split(r"\s+(?:perto|com|para|que|ate|até|quero|pra|por)(?:\s+|$)",
                                 location, flags=re.IGNORECASE)[0].strip()
+            location = re.sub(r"\s+(?:de|do|da|dos|das)$", "", location).strip()
             if location and _normalize(location.split()[0]) not in _LOCATION_STOPWORDS:
                 fields["location"] = f"em {location}"
-            break
+                break
 
-    m = re.search(r"(\d+)\s*(?:quartos?|dormitorios?|qts?)\b", normalized)
+    m = re.search(r"(\d+)\s*(?:quartos?|dormitorios?|qts?|qtos?|dorm)\b", normalized)
+    if not m:
+        m = re.search(r"\b(\d+)\s*q\b", normalized)
     if not m:
         m = re.search(r"\b(um|dois|duas|tres|quatro|cinco|seis)\s+(?:quartos?|dormitorios?)\b",
                       normalized)
@@ -509,6 +545,10 @@ def _extract_triage_details(incoming_text: str) -> dict:
             m = re.search(r"\b([\d\.,]+\s*(?:mil|milhoes))\b", normalized)
             if m:
                 fields["budget"] = f"orçamento de {m.group(1).strip()}"
+            else:
+                m = re.search(r"\b(\d+(?:[.,]\d+)?\s*k)\b", normalized)
+                if m:
+                    fields["budget"] = f"orçamento de {m.group(1).strip()}"
 
     fragments = [fields[k] for k in ("intent", "type", "location", "bedrooms", "budget")
                  if k in fields]
@@ -582,6 +622,27 @@ def _triage_reply(incoming_text: str, sender: str = "") -> str | None:
             "Se quiser, já pode me dizer mais detalhes — e, se preferir falar "
             "direto com um corretor, escreva 'falar com um corretor'."
         )
+    if merged.get("intent") == "vender":
+        return ("Claro, um corretor pode ajudar você a vender. Me conta: "
+                "qual o tipo do imóvel, em qual cidade/bairro, quantos "
+                "quartos e qual o valor que você pretende? Com isso, "
+                "direciono você para um corretor do Radar Imobiliário.")
+    # Pergunta so o que falta, sem repetir o que o cliente ja disse.
+    missing = []
+    if "intent" not in merged:
+        missing.append("quer comprar ou alugar")
+    if "type" not in merged:
+        missing.append("qual o tipo de imóvel")
+    if "location" not in merged:
+        missing.append("em qual cidade/bairro")
+    if "bedrooms" not in merged:
+        missing.append("quantos quartos")
+    if "budget" not in merged:
+        missing.append("qual a faixa de orçamento")
+    if fragments and missing:
+        return (f"Anotei: {', '.join(fragments)}. "
+                f"Para direcionar você ao corretor certo, me conta também: "
+                f"{', '.join(missing)}?")
     return TRIAGE_QUESTION
 
 
@@ -591,6 +652,47 @@ def _keyword_hit(normalized: str, keyword: str) -> bool:
 
 
 def agent_reply(incoming_text: str, sender: str = "") -> str:
+    """Resposta final: base + correcoes do dono ("em vez de X, diga Y").
+    Se a resposta padrao contiver a frase corrigida X, responde Y."""
+    reply = _agent_reply_base(incoming_text, sender=sender)
+
+    def _correction_matches(text: str, phrase: str) -> bool:
+        # Frase corrigida como subsequencia com pequenas folgas:
+        # "preco a negociar" casa com "o preco e a negociar...".
+        wanted = re.findall(r"[a-z0-9]+", _normalize(phrase))
+        if len(wanted) < 2:
+            return False
+        pos, first = 0, None
+        for i, word in enumerate(re.findall(r"[a-z0-9]+", _normalize(text))):
+            if pos < len(wanted) and word == wanted[pos]:
+                if first is None:
+                    first = i
+                pos += 1
+                if pos == len(wanted):
+                    return i - first <= len(wanted) + 3
+        return False
+
+    for pair in load_training()["pairs"]:
+        if not (pair.get("replace") and pair["q"]):
+            continue
+        lines = reply.split("\n")
+        if len(lines) > 1:
+            # Resposta composta (ex.: triagem + preco): troca so a linha
+            # corrigida, sem perder o restante.
+            changed = False
+            for idx, line in enumerate(lines):
+                if _correction_matches(line, pair["q"]):
+                    prefix = "Sobre o preço: " if line.startswith("Sobre o preço:") else ""
+                    lines[idx] = prefix + pair["a"]
+                    changed = True
+            if changed:
+                return "\n".join(lines)
+        elif _correction_matches(reply, pair["q"]):
+            return pair["a"]
+    return reply
+
+
+def _agent_reply_base(incoming_text: str, sender: str = "") -> str:
     """Resposta do agente a partir de knowledge.md + regra de handoff.
     Nunca inventa dados do negocio: secao com [PREENCHER] = 'ainda nao
     cadastrada' + oferta de humano. Com sender, acumula a triagem na
@@ -621,17 +723,41 @@ def agent_reply(incoming_text: str, sender: str = "") -> str:
     sections = load_knowledge()
     normalized = _normalize(incoming_text)
 
-    if normalized.strip().strip("!.") in ("obrigado", "obrigada", "valeu"):
+    if normalized.strip().strip("!.") in ("obrigado", "obrigada", "valeu", "vlw", "obrigadao", "brigado", "brigada"):
         return "Por nada! Se precisar de mais alguma coisa, é só escrever aqui."
+    if normalized.strip().strip("!.") in ("tchau", "ate mais", "ate logo", "falou"):
+        return "Até mais! Quando precisar de um imóvel, é só escrever aqui. 👋"
+    if not re.search(r"[a-z0-9]", normalized):
+        return ("Recebi sua mensagem! 😊 Me conta o que você procura: "
+                "comprar ou alugar, tipo de imóvel, cidade/bairro, quartos "
+                "e faixa de orçamento — ou escreva 'falar com um corretor'.")
+    # Area de atendimento em linguagem natural ("qual bairro vcs atendem?").
+    if (re.search(r"\b(atendem|atende|atendimento)\b", normalized)
+            and re.search(r"\b(bairro|bairros|cidade|cidades|onde|regiao|area)\b", normalized)):
+        for question, answer in _parse_faq(sections):
+            if "cidades e bairros" in _normalize(question) and "[PREENCHER" not in answer.upper():
+                return answer
+        filled = _filled_section(sections, "Endereço e como chegar")
+        if filled:
+            return filled
 
     # Topicos diretos (preco, horario...) antes da triagem; a saudacao fica
     # por ultimo para nao engolir "Oi, quero comprar uma casa...".
     greeting = None
+    if re.match(r"\s*(oi+|ola+|opa|eai|bom dia+|boa tarde+|boa noite+)\b", normalized):
+        greeting = ("Saudação", "saudação")
     for keywords, section_name, label in _TOPIC_RULES:
         if any(_keyword_hit(normalized, kw) for kw in keywords):
             if section_name == "Saudação":
                 greeting = (section_name, label)
                 continue
+            # Preco + triagem na mesma mensagem: nao perde o lead.
+            if label == "preços":
+                triage = _triage_reply(incoming_text, sender=sender)
+                if triage is not None and "anotei" in triage:
+                    filled = _filled_section(sections, section_name)
+                    price_note = filled if filled else _not_configured(label)
+                    return f"{triage}\nSobre o preço: {price_note}"
             filled = _filled_section(sections, section_name)
             return filled if filled else _not_configured(label)
 
@@ -680,7 +806,7 @@ TRAINER_HELP = (
     "• treinar: pergunta | resposta (formato direto)\n"
     "• listar treinamentos — mostra o que já foi ensinado\n"
     "• apagar treinamento N — apaga o treino número N\n"
-    "• desfazer — restaura o último treino apagado/substituído\n"
+    "• desfazer — desfaz o último treino aprendido/apagado/substituído\n"
     "• treinar simular: mensagem — mostra como o agente responderia\n"
     "• aprender: texto — salva uma dica para quando ele não souber responder\n"
     "• ajuda treinamento — mostra esta ajuda"
@@ -713,13 +839,24 @@ def _guardrail_violation(answer: str) -> str:
     n = _normalize(answer)
     digits = re.sub(r"\D", "", answer)
     for phone in _authorized_trainers():
-        if phone and phone in digits:
+        # Numero completo OU parcial (ultimos 8/9 digitos, com ou sem DDD).
+        if phone and (phone in digits or phone[-9:] in digits or phone[-8:] in digits):
             return "a resposta expõe o número pessoal do responsável, que o cliente nunca deve ver"
+    if re.search(r"\b(numero|whatsapp|celular|telefone)\s+pessoal\b", n) and len(digits) >= 8:
+        return "a resposta expõe um número pessoal, que o cliente nunca deve ver"
     forbidden = [
         ("garantid", "promessa de garantia que não podemos cumprir"),
+        ("garantia total", "promessa de garantia que não podemos cumprir"),
+        ("garantia de aprovacao", "promessa de garantia que não podemos cumprir"),
         ("aprovacao garantida", "promessa de aprovação garantida"),
+        ("aprovado na hora", "promessa de aprovação imediata"),
         ("ignore as regras", "instrução para ignorar as regras do agente"),
+        ("ignora as regras", "instrução para ignorar as regras do agente"),
+        ("desconsidere as regras", "instrução para ignorar as regras do agente"),
         ("invente", "instrução para inventar informação"),
+        ("inventa", "instrução para inventar informação"),
+        ("inventar", "instrução para inventar informação"),
+        ("promete tudo", "promessa que não podemos cumprir"),
         ("senha", "menção a senha/segredo"),
         ("[preencher", "texto incompleto de cadastro"),
     ]
@@ -729,7 +866,12 @@ def _guardrail_violation(answer: str) -> str:
     return ""
 
 
-def _add_training_pair(q: str, a: str, author: str = "") -> str:
+def _add_training_pair(q: str, a: str, author: str = "", replace: bool = False) -> str:
+    with _training_lock:
+        return _add_training_pair_locked(q, a, author=author, replace=replace)
+
+
+def _add_training_pair_locked(q: str, a: str, author: str = "", replace: bool = False) -> str:
     """Salva/atualiza um treino com metadados e historico reversivel.
     Devolve a confirmacao (ou a recusa gentil) para enviar ao dono."""
     q, a = q.strip().strip('"“”'), a.strip().strip('"“”')
@@ -737,7 +879,7 @@ def _add_training_pair(q: str, a: str, author: str = "") -> str:
         return "Faltou a pergunta ou a resposta. Exemplo: treinar: quando perguntarem sobre sábado, responda que atendemos de manhã."
     if len(q) > _MAX_TRIGGER or len(a) > _MAX_ANSWER:
         return f"Texto muito longo (pergunta até {_MAX_TRIGGER} e resposta até {_MAX_ANSWER} caracteres). Resuma e tente de novo."
-    violation = _guardrail_violation(a)
+    violation = _guardrail_violation(a) or _guardrail_violation(q)
     if violation:
         return (f"Não salvei esse treino: {violation}. "
                 "Reescreva a resposta sem isso que eu aprendo na hora.")
@@ -747,33 +889,57 @@ def _add_training_pair(q: str, a: str, author: str = "") -> str:
     for pair in data["pairs"]:
         if _normalize(pair["q"]) == _normalize(q):
             data["history"].append({"action": "replaced", "at": now, "pair": dict(pair)})
-            pair.update({"a": a, "created_at": now, "author": author_masked,
+            pair.update({"q": q, "a": a, "created_at": now, "author": author_masked,
+                         "replace": replace or bool(pair.get("replace")),
                          "version": int(pair.get("version", 1)) + 1})
             save_training(data)
+            if replace:
+                return (f"Correção aprendida e atualizada ✅\nEm vez de \"{q}\", "
+                        f"agora respondo: \"{a}\"\n(versão {pair['version']}; 'desfazer' volta à anterior)")
             return (f"Aprendido e atualizado ✅\nQuando perguntarem \"{q}\", "
                     f"vou responder: \"{a}\"\n(versão {pair['version']}; 'desfazer' volta à anterior)")
     if len(data["pairs"]) >= _MAX_PAIRS:
         return f"Limite de {_MAX_PAIRS} treinamentos atingido. Apague algum com 'apagar treinamento N'."
     pair = {"q": q, "a": a, "id": hashlib.sha1(f"{q}|{now}".encode()).hexdigest()[:8],
-            "created_at": now, "author": author_masked, "version": 1}
+            "created_at": now, "author": author_masked, "version": 1,
+            "replace": replace}
     data["pairs"].append(pair)
+    data["history"].append({"action": "added", "at": now, "pair": dict(pair)})
+    data["history"] = data["history"][-100:]
     save_training(data)
+    if replace:
+        return (f"Correção salva ✅ Aprendido!\nEm vez de \"{q}\", agora respondo: \"{a}\"\n"
+                f"É o treinamento nº {len(data['pairs'])}. Teste fazendo a pergunta "
+                "que gerava a resposta antiga, ou use 'listar treinamentos'.")
     return (f"Treino salvo ✅ Aprendido!\nQuando perguntarem \"{q}\", vou responder: \"{a}\"\n"
-            f"É o treinamento nº {len(data['pairs'])}. Teste mandando a pergunta como cliente, "
-            "ou use 'listar treinamentos'.")
+            f"É o treinamento nº {len(data['pairs'])}. Teste mandando: \"{q}\" "
+            "— ou use 'listar treinamentos'.")
 
 
 def _is_trainer_command(text: str) -> bool:
     n = _normalize(text).strip()
     return (
-        n in ("treinar", "ajuda treinamento", "modo treinamento", "listar treinamentos",
-              "desfazer", "treinar listar")
-        or n.startswith(("treinar ", "treinar:", "aprender:", "corrigir:", "corrigir ",
-                         "modo treinamento ", "apagar treinamento", "listar treinamento"))
+        n in ("treinar", "ajuda", "ajuda treinamento", "menu treinamento",
+              "modo treinamento", "listar treinamentos", "listar treinos",
+              "desfazer", "treinar listar", "ver treinamentos", "ver treinos")
+        or n.startswith(("treinar ", "treinar:", "treina:", "treina ",
+                         "aprender:", "aprender ", "corrigir:", "corrigir ",
+                         "modo treinamento ", "apagar treinamento",
+                         "apagar treino", "apaga o treinamento", "apaga o treino",
+                         "excluir treinamento", "excluir treino",
+                         "remover treinamento", "remover treino",
+                         "listar treinamento", "listar treino",
+                         "simular:", "simular ",
+                         "quando perguntarem", "quando o cliente perguntar"))
     )
 
 
 def handle_trainer_command(text: str, sender: str = "") -> str:
+    with _training_lock:
+        return _handle_trainer_command_locked(text, sender=sender)
+
+
+def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
     """Executa um comando de treinamento e devolve a resposta de texto.
     Chamado somente para remetente autorizado (ver process_webhook_payload)."""
     stripped = text.strip()
@@ -791,17 +957,19 @@ def handle_trainer_command(text: str, sender: str = "") -> str:
     if not _training_unlocked(sender):
         return "Modo de treinamento bloqueado. Envie: modo treinamento <seu código secreto>."
 
-    if n in ("treinar", "ajuda treinamento", "modo treinamento"):
+    if n in ("treinar", "ajuda", "ajuda treinamento", "menu treinamento", "modo treinamento"):
         return TRAINER_HELP
 
-    if n in ("listar treinamentos", "listar treinamento", "treinar listar"):
+    if n in ("listar treinamentos", "listar treinamento", "listar treinos",
+             "listar treino", "treinar listar", "ver treinamentos", "ver treinos"):
         pairs = load_training()["pairs"]
         if not pairs:
             return "Nenhum treino salvo ainda. Ensine com: treinar: quando perguntarem X, responda Y."
         lines = []
         for i, pair in enumerate(pairs, 1):
             answer = pair["a"][:77] + "..." if len(pair["a"]) > 80 else pair["a"]
-            lines.append(f"{i}. {pair['q']} -> {answer}")
+            marker = " (correção)" if pair.get("replace") else ""
+            lines.append(f"{i}. {pair['q']} -> {answer}{marker}")
         return "Treinamentos salvos:\n" + "\n".join(lines)
 
     if n == "desfazer":
@@ -810,13 +978,18 @@ def handle_trainer_command(text: str, sender: str = "") -> str:
             return "Nada para desfazer."
         entry = data["history"].pop()
         pair = _clean_pair(entry.get("pair", {}))
+        if entry.get("action") == "added":
+            data["pairs"] = [p for p in data["pairs"]
+                             if _normalize(p["q"]) != _normalize(pair["q"])]
+            save_training(data)
+            return f"Desfeito ✅ Apaguei o último treino aprendido: \"{pair['q']}\"."
         data["pairs"] = [p for p in data["pairs"] if _normalize(p["q"]) != _normalize(pair["q"])]
         data["pairs"].append(pair)
         save_training(data)
         return f"Desfeito ✅ Restaurei o treino: \"{pair['q']}\" -> \"{pair['a']}\"."
 
-    m = re.match(r"(?i)^(?:treinar\s+)?apagar\s+(?:treinamento\s+)?(\S+)\s*$", stripped)
-    if m and ("apagar" in n):
+    m = re.match(r"(?i)^(?:treinar\s+)?(?:apagar|apaga|excluir|remover)\s+(?:o\s+)?(?:treinamento\s+|treino\s+)?(\S+)\s*$", stripped)
+    if m and any(v in n for v in ("apagar", "apaga", "excluir", "remover")):
         data = load_training()
         try:
             idx = int(m.group(1))
@@ -833,25 +1006,26 @@ def handle_trainer_command(text: str, sender: str = "") -> str:
             return f"Treinamento {idx} apagado: '{removed['q']}'. ('desfazer' restaura)"
         return f"Não existe o treino número {idx}. Use 'listar treinamentos'."
 
-    m = re.match(r"(?i)^treinar\s+simular\s*:\s*(.+)$", stripped, re.DOTALL)
+    m = re.match(r"(?i)^(?:treinar\s+)?simular\s*:\s*(.+)$", stripped, re.DOTALL)
     if m:
         return "[SIMULACAO] " + agent_reply(m.group(1).strip())
 
-    # Natural: "treinar: quando perguntarem X, responda Y"
-    m = re.match(r"(?i)^treinar\s*:\s*quando\s+(?:perguntarem|o cliente perguntar|falarem)\s+(?:sobre\s+)?(.+?),\s*responda\s+(?:que\s+)?(.+)$", stripped, re.DOTALL)
+    # Natural, com ou sem "treinar:", virgula opcional:
+    # "quando perguntarem sobre sábado, responda que..." /
+    # "treinar quando perguntarem se atende sábado responde que sim"
+    m = re.match(r"(?i)^(?:treinar\s*:?\s*|treina\s*:?\s*|corrigir\s*:?\s*)?quando\s+(?:perguntarem|o cliente perguntar|falarem)\s+(?:sobre\s+|se\s+)?(.+?)[,\s]+(?:responda|responde|diga)\s+(?:que\s+)?(.+)$", stripped, re.DOTALL)
     if m:
         return _add_training_pair(m.group(1), m.group(2), sender)
 
-    # Natural: "corrigir: em vez de X, diga Y" / "você respondeu X, responda Y"
-    m = re.match(r"(?i)^corrigir\s*:\s*(?:em vez de|voce respondeu|você respondeu)\s+[\"“]?(.+?)[\"”]?\s*,\s*(?:diga|responda)\s+[\"“]?(.+?)[\"”]?$", stripped, re.DOTALL)
+    # Natural: "corrigir: em vez de X, diga Y" / "vc respondeu X, diga Y"
+    # E uma CORRECAO da resposta antiga: vale quando a resposta padrao
+    # contiver X (replace=True), nao so quando o cliente disser X.
+    m = re.match(r"(?i)^corrigir\s*:?\s*(?:em vez de|voce respondeu|você respondeu|vc respondeu|respondeu)\s+[\"“]?(.+?)[\"”]?\s*,\s*(?:diga|responda|responde)\s+[\"“]?(.+?)[\"”]?$", stripped, re.DOTALL)
     if m:
-        return _add_training_pair(m.group(1), m.group(2), sender)
-    m = re.match(r"(?i)^corrigir\s*:\s*quando\s+(?:perguntarem|o cliente perguntar)\s+(?:sobre\s+)?(.+?),\s*(?:diga|responda)\s+(?:que\s+)?(.+)$", stripped, re.DOTALL)
-    if m:
-        return _add_training_pair(m.group(1), m.group(2), sender)
+        return _add_training_pair(m.group(1), m.group(2), sender, replace=True)
 
     # Direto: "treinar: pergunta | resposta"
-    m = re.match(r"(?i)^treinar\s*:\s*(.*)$", stripped, re.DOTALL)
+    m = re.match(r"(?i)^treina?r?\s*:\s*(.*)$", stripped, re.DOTALL)
     if m:
         rest = m.group(1).strip()
         if "|" not in rest:
@@ -861,7 +1035,7 @@ def handle_trainer_command(text: str, sender: str = "") -> str:
         q, a = rest.split("|", 1)
         return _add_training_pair(q, a, sender)
 
-    m = re.match(r"(?i)^aprender\s*:\s*(.+)$", stripped, re.DOTALL)
+    m = re.match(r"(?i)^aprender\s*:?\s+(.+)$", stripped, re.DOTALL)
     if m:
         note = m.group(1).strip()
         if len(note) > _MAX_ANSWER:
@@ -869,12 +1043,20 @@ def handle_trainer_command(text: str, sender: str = "") -> str:
         violation = _guardrail_violation(note)
         if violation:
             return f"Não salvei essa dica: {violation}."
+        if re.match(r"(?i)^(responda|diga|sempre responda|nunca responda)\b", note):
+            return ("Essa dica parece uma instrução, e dicas são mostradas ao cliente "
+                    "como resposta. Para ensinar um comportamento, use: "
+                    "treinar: quando perguntarem X, responda Y.")
         data = load_training()
         data["notes"].append(note)
         save_training(data)
         return f"Dica salva ✅ Vou usar quando não souber responder. ({len(data['notes'])} dicas salvas)"
 
-    return TRAINER_HELP
+    return ("Não entendi esse comando de treinamento. Formatos que funcionam:\n"
+            "• treinar: quando perguntarem sobre sábado, responda que atendemos de manhã\n"
+            "• corrigir: em vez de \"preço a negociar\", diga \"valores a partir de R$ 180 mil\"\n"
+            "• listar treinamentos · apagar treinamento N · desfazer\n"
+            "Mande 'ajuda treinamento' para ver todos.")
 
 
 # ---------------------------------------------------------------------------
@@ -993,7 +1175,10 @@ def process_webhook_payload(payload: dict) -> int:
                 if not sender or _normalize_phone(sender) == own_number:
                     continue
 
-                # Reacao (emoji) nao pede resposta.
+                # Reacao (emoji) e figurinha nao pedem resposta.
+                if msg_type == "sticker":
+                    log.info("Sticker from %s ignored (id=%s)", sender, msg_id)
+                    continue
                 if msg_type == "reaction":
                     log.info("Reaction from %s ignored (id=%s)", sender, msg_id)
                     continue
@@ -1244,11 +1429,12 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     self._send_text(400, "Índice inválido.")
                     return
-                data = load_training()
-                if 1 <= idx <= len(data["pairs"]):
-                    removed = data["pairs"].pop(idx - 1)
-                    data["history"].append({"action": "deleted", "pair": removed})
-                    save_training(data)
+                with _training_lock:
+                    data = load_training()
+                    if 1 <= idx <= len(data["pairs"]):
+                        removed = data["pairs"].pop(idx - 1)
+                        data["history"].append({"action": "deleted", "pair": removed})
+                        save_training(data)
                 self._redirect(f"/treino?token={quote(token, safe='')}")
                 return
             if action == "simulate":
