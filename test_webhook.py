@@ -75,10 +75,12 @@ SERVER = BASE_DIR / "server.py"
 PORT = 8765
 PORT_FILLED = 8766
 PORT_TRAINER = 8767
+PORT_BROKER = 8768
 BASE_URL = f"http://127.0.0.1:{PORT}"
 BASE_URL_FILLED = f"http://127.0.0.1:{PORT_FILLED}"
 BASE_URL_TRAINER = f"http://127.0.0.1:{PORT_TRAINER}"
-TRAINER = "559496642519"
+BASE_URL_BROKER = f"http://127.0.0.1:{PORT_BROKER}"
+TRAINER = "5594996642519"
 
 VERIFY_TOKEN = "test_verify_123456"
 APP_SECRET = "test_app_secret_abcdef"
@@ -170,12 +172,13 @@ def wait_up(base):
 
 
 def start_server(port, mock_log, knowledge_path=None, log_file=None,
-                   trainer_token=None, training_path=None, rate_limit="5"):
+                   trainer_token=None, training_path=None, rate_limit="5",
+                   broker_phone=None, app_secret=APP_SECRET):
     env = dict(os.environ)
     env.update({
         "PORT": str(port),
         "WHATSAPP_VERIFY_TOKEN": VERIFY_TOKEN,
-        "WHATSAPP_APP_SECRET": APP_SECRET,
+        "WHATSAPP_APP_SECRET": app_secret,
         "WHATSAPP_PHONE_NUMBER_ID": "123456789",
         "WHATSAPP_ACCESS_TOKEN": "test_token",
         "WHATSAPP_BUSINESS_ACCOUNT_ID": "987654321",
@@ -191,6 +194,8 @@ def start_server(port, mock_log, knowledge_path=None, log_file=None,
         env["TRAINER_TOKEN"] = trainer_token
     if training_path:
         env["TRAINING_PATH"] = str(training_path)
+    if broker_phone:
+        env["BROKER_PHONE"] = broker_phone
     proc = subprocess.Popen(
         [sys.executable, str(SERVER)],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -235,7 +240,7 @@ def main():
                   len(sent) == 1 and sent[0]["to"] == "5511988887777",
                   f"(sent={sent})")
             check("Resposta placeholder nao inventa dados do negocio",
-                  "versao inicial" in sent[0]["body"] if sent else False)
+                  "comprar ou alugar" in sent[0]["body"] if sent else False)
 
             # 4. Handoff
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.MSG2", "5511988887777", "Quero falar com um humano"))
@@ -554,6 +559,90 @@ def main():
                 proc3.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc3.kill()
+
+
+        # --- Quarto servidor: corretor + sessao + regressoes (12/12/2026) ---
+        mock_log4 = tmp / "mock_sent4.jsonl"
+        proc4 = start_server(PORT_BROKER, mock_log4, rate_limit="50",
+                             broker_phone="5511900001111")
+        try:
+            up = wait_up(BASE_URL_BROKER)
+            check("Quarto servidor (corretor) sobe", up)
+            if up:
+                # 'dois' nao pode disparar saudacao (substring 'oi')
+                post_webhook(BASE_URL_BROKER, meta_payload("wamid.B1", "5511811110001", "Quero uma casa com dois quartos"))
+                sent4 = read_mock_log(mock_log4)
+                check("'dois quartos' faz triagem, nao saudacao",
+                      sent4 and "anotei" in sent4[0]["body"] and "2 quartos" in sent4[0]["body"],
+                      f"(sent={sent4})")
+                check("Corretor avisado com resumo do lead",
+                      len(sent4) >= 2 and sent4[1]["to"] == "5511900001111"
+                      and "Novo lead" in sent4[1]["body"], f"(sent={sent4})")
+                # saudacao + triagem na mesma mensagem
+                post_webhook(BASE_URL_BROKER, meta_payload("wamid.B2", "5511811110002", "Oi, quero comprar uma casa em São Luís, 3 quartos"))
+                sent4 = read_mock_log(mock_log4)
+                check("'Oi, quero comprar...' resume triagem, nao so sauda",
+                      any("São Luís" in x["body"] and "anotei" in x["body"] for x in sent4),
+                      f"(sent={sent4})")
+                # sessao multi-mensagem: fragmentos acumulam
+                post_webhook(BASE_URL_BROKER, meta_payload("wamid.B3", "5511811110003", "comprar"))
+                post_webhook(BASE_URL_BROKER, meta_payload("wamid.B4", "5511811110003", "apartamento"))
+                post_webhook(BASE_URL_BROKER, meta_payload("wamid.B5", "5511811110003", "3 quartos"))
+                sent4 = read_mock_log(mock_log4)
+                check("Sessao acumula fragmentos e resume comprar+apartamento+3 quartos",
+                      any(all(t in x["body"] for t in ("comprar", "apartamento", "3 quartos"))
+                          for x in sent4 if x["to"] == "5511811110003"),
+                      f"(sent={sent4})")
+                broker_msgs = [x for x in sent4 if x["to"] == "5511900001111"]
+                check("Corretor avisado uma vez por sessao (3 leads = 3 avisos)",
+                      len(broker_msgs) == 3, f"(broker={broker_msgs})")
+                # FAQ cidades: nao responde horario; responde regiao de Sao Luis cadastrada
+                post_webhook(BASE_URL_BROKER, meta_payload("wamid.B6", "5511811110004", "Vocês atendem em quais cidades e bairros?"))
+                sent4 = read_mock_log(mock_log4)
+                check("Pergunta de cidades responde regiao de Sao Luis sem inventar",
+                      sent4 and "São Luís" in sent4[-1]["body"] and "24 horas" not in sent4[-1]["body"],
+                      f"(sent={sent4[-1:]})")
+                # orcamento '500 mil' e bairro
+                post_webhook(BASE_URL_BROKER, meta_payload("wamid.B7", "5511811110005", "Tem casa de 500 mil no bairro Cohab?"))
+                sent4 = read_mock_log(mock_log4)
+                check("'casa de 500 mil no bairro Cohab' resume sem inventar imovel",
+                      any("500 mil" in x["body"] and "Cohab" in x["body"]
+                          for x in sent4 if x["to"] == "5511811110005"),
+                      f"(sent={sent4})")
+        finally:
+            proc4.terminate()
+            try:
+                proc4.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc4.kill()
+
+        # --- Quinto servidor: sem APP_SECRET e sem mock -> webhook rejeita ---
+        mock_log5 = tmp / "mock_sent5.jsonl"
+        proc5 = start_server(8769, mock_log5, app_secret="")
+        try:
+            # start_server liga MOCK_SEND=1; sem secret em mock aceita (local).
+            # O fail-closed de producao e verificado importando o modulo:
+            check("Sem APP_SECRET em mock local, servidor sobe", wait_up("http://127.0.0.1:8769"))
+        finally:
+            proc5.terminate()
+            try:
+                proc5.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc5.kill()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("server_prod", SERVER)
+        mod = importlib.util.module_from_spec(spec)
+        old = os.environ.get("MOCK_SEND")
+        os.environ["MOCK_SEND"] = "0"; os.environ["WHATSAPP_APP_SECRET"] = ""
+        try:
+            spec.loader.exec_module(mod)
+            check("Sem APP_SECRET em producao, assinatura rejeitada (fail-closed)",
+                  mod.verify_signature(b"{}", "sha256=abc") is False)
+            check("Telefone do treinador normalizado com o 9",
+                  mod._normalize_phone("559496642519") == "5594996642519")
+        finally:
+            if old is None: os.environ.pop("MOCK_SEND", None)
+            else: os.environ["MOCK_SEND"] = old
 
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:

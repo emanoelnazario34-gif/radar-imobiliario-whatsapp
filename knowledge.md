@@ -26,7 +26,7 @@ Estamos sempre abertos — atendimento 24 horas, todos os dias.
 
 ## Endereço e como chegar
 
-[PREENCHER: endereço completo e referência, ou "Atendemos somente online / por WhatsApp", se for o caso.]
+Atendemos online, pelo WhatsApp, em toda a região de São Luís (MA).
 
 ## O que a empresa faz
 
@@ -52,7 +52,7 @@ O prazo depende do imóvel e da negociação — um corretor confirma com você 
 
 Um corretor do Radar Imobiliário vai assumir a conversa e continuar o atendimento com você.
 
-[PREENCHER: nome e contato do corretor (ou da equipe de corretores) que assume, e por onde ele é avisado.]
+O corretor responsável é avisado pelo WhatsApp assim que você conta o que procura, e entra em contato para continuar o atendimento.
 
 ## Perguntas frequentes
 
@@ -73,7 +73,7 @@ Q: Como falo com um corretor?
 A: É só escrever "falar com um corretor" que um corretor do Radar Imobiliário assume a conversa e continua o atendimento com você.
 
 Q: Vocês atendem em quais cidades e bairros?
-A: [PREENCHER: cidades e bairros atendidos pelo Radar Imobiliário.]
+A: Atendemos toda a região de São Luís (MA). Me diga o bairro que você procura que um corretor confirma as opções para você.
 
 Q: Quais imóveis vocês têm disponíveis?
 A: [PREENCHER: tipos de imóveis disponíveis — ex.: casas, apartamentos e terrenos — e como o corretor apresenta as opções. Não liste imóveis específicos sem confirmar com o corretor.]

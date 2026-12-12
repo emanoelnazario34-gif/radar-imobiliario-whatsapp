@@ -18,7 +18,10 @@ Variaveis de ambiente (ver .env.example):
     WHATSAPP_BUSINESS_ACCOUNT_ID   ID da conta do WhatsApp Business (WABA / Messaging account)
     KNOWLEDGE_PATH                 Caminho de knowledge.md (padrao: knowledge.md ao lado deste arquivo)
     TRAINING_PATH                  Caminho de training.json (padrao: training.json ao lado deste arquivo)
-    TRAINER_PHONE                  Numero do treinador (so digitos, padrao: 559496642519).
+    TRAINER_PHONE                  Numero do treinador (so digitos, padrao: 5594996642519).
+    BROKER_PHONE                   Numero do corretor que recebe o resumo do lead
+                                   (so digitos, com DDI+DDD). Sem ele, o handoff
+                                   fica so no log — nenhum corretor e avisado.
                                    Somente mensagens desse numero usam os comandos de treino.
     TRAINER_TOKEN                  Senha da pagina de treino /treino?token=<TRAINER_TOKEN>.
                                    Sem ele, a pagina devolve 403.
@@ -90,7 +93,8 @@ MOCK_SEND_LOG = Path(os.environ.get("MOCK_SEND_LOG", str(BASE_DIR / "mock_sent.j
 PORT = int(os.environ.get("PORT", "8000"))
 KNOWLEDGE_PATH = Path(os.environ.get("KNOWLEDGE_PATH", str(BASE_DIR / "knowledge.md")))
 TRAINING_PATH = Path(os.environ.get("TRAINING_PATH", str(BASE_DIR / "training.json")))
-TRAINER_PHONE = os.environ.get("TRAINER_PHONE", "559496642519")
+TRAINER_PHONE = os.environ.get("TRAINER_PHONE", "5594996642519")
+BROKER_PHONE = os.environ.get("BROKER_PHONE", "")
 TRAINER_TOKEN = os.environ.get("TRAINER_TOKEN", "")
 LOG_FILE = Path(os.environ.get("LOG_FILE", str(BASE_DIR / "whatsapp-agent.log")))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
@@ -136,8 +140,40 @@ def _is_duplicate(msg_id: str) -> bool:
     return False
 
 
+def _normalize_phone(phone: str) -> str:
+    """So digitos; numero brasileiro de 12 digitos (sem o 9) ganha o 9,
+    para o wa_id da Meta (13 digitos) casar com o numero configurado."""
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) == 12 and digits.startswith("55"):
+        digits = digits[:4] + "9" + digits[4:]
+    return digits
+
+
+# Sessao de triagem por remetente (em memoria, expira em 24h): acumula os
+# detalhes ditos em mensagens separadas ("comprar" / "casa" / "3 quartos").
+_sessions: dict = {}
+_SESSION_TTL_SECONDS = 24 * 3600
+_MAX_SESSIONS = 5000
+
+
+def _get_session(sender: str) -> dict:
+    now = time.time()
+    if len(_sessions) > _MAX_SESSIONS:
+        for key in [k for k, v in _sessions.items() if now - v["updated"] > _SESSION_TTL_SECONDS]:
+            del _sessions[key]
+    sess = _sessions.get(sender)
+    if sess is None or now - sess["updated"] > _SESSION_TTL_SECONDS:
+        sess = {"fields": {}, "notified": False, "updated": now}
+        _sessions[sender] = sess
+    return sess
+
+
 def _is_rate_limited(sender: str) -> bool:
     now = time.monotonic()
+    if len(_sender_history) > 5000:  # poda remetentes antigos
+        for key in [k for k, v in _sender_history.items()
+                    if not v or now - v[-1] >= _RATE_WINDOW_SECONDS]:
+            del _sender_history[key]
     history = [t for t in _sender_history.get(sender, []) if now - t < _RATE_WINDOW_SECONDS]
     if len(history) >= RATE_LIMIT_PER_MINUTE:
         _sender_history[sender] = history
@@ -321,9 +357,10 @@ MEDIA_REPLY = (
 )
 
 PLACEHOLDER_REPLY = (
-    "Ola! Recebi sua mensagem e sou o agente de atendimento (versao inicial). "
-    "Em breve vou responder com as informacoes do negocio. "
-    "Se preferir falar com uma pessoa, escreva 'falar com um humano'."
+    "Recebi sua mensagem! Para eu ajudar: você quer comprar ou alugar? "
+    "Qual o tipo de imóvel, em qual cidade/bairro, quantos quartos e qual "
+    "a faixa de orçamento? Com isso, direciono você para um corretor do "
+    "Radar Imobiliário. Se preferir, escreva 'falar com um corretor'."
 )
 
 # (palavras-chave normalizadas, secao em knowledge.md, rotulo para 'nao cadastrado')
@@ -374,81 +411,136 @@ _PROPERTY_TYPES = [
 ]
 
 _LOCATION_PATTERNS = [
-    r"\bno bairro\s+([A-ZÀ-Ú][\wÀ-ú]+(?:\s+[A-ZÀ-Ú][\wÀ-ú]+)?)",
-    r"\bna cidade\s+de\s+([A-ZÀ-Ú][\wÀ-ú]+(?:\s+[A-ZÀ-Ú][\wÀ-ú]+)?)",
-    r"\bcidade\s+de\s+([A-ZÀ-Ú][\wÀ-ú]+(?:\s+[A-ZÀ-Ú][\wÀ-ú]+)?)",
-    r"\bbairro\s+([A-ZÀ-Ú][\wÀ-ú]+(?:\s+[A-ZÀ-Ú][\wÀ-ú]+)?)",
-    r"\bem\s+([A-ZÀ-Ú][\wÀ-ú]+(?:\s+[A-ZÀ-Ú][\wÀ-ú]+)?)",
+    r"\bno bairro\s+([\wÀ-ú]+(?:\s+[\wÀ-ú]+)?)",
+    r"\bna cidade\s+de\s+([\wÀ-ú]+(?:\s+[\wÀ-ú]+)?)",
+    r"\bcidade\s+de\s+([\wÀ-ú]+(?:\s+[\wÀ-ú]+)?)",
+    r"\bbairro\s+([\wÀ-ú]+(?:\s+[\wÀ-ú]+)?)",
+    r"\b(?:em|no|na)\s+([A-ZÀ-Ú][\wÀ-ú]+(?:\s+[A-ZÀ-Ú][\wÀ-ú]+)?)",
+    r"\bem\s+(s[aã]o\s+[\wÀ-ú]+|santa\s+[\wÀ-ú]+|santo\s+[\wÀ-ú]+)",
 ]
+_LOCATION_STOPWORDS = {"um", "uma", "uns", "umas", "casa", "apartamento",
+                       "terreno", "imovel", "imóvel", "breve", "geral"}
+
+
+_BEDROOM_WORDS = {"um": "1", "dois": "2", "duas": "2", "tres": "3",
+                  "quatro": "4", "cinco": "5", "seis": "6"}
 
 
 def _extract_triage_details(incoming_text: str) -> dict:
-    """Extrai, só do que o cliente escreveu, as categorias da triagem:
-    intenção (comprar/alugar), tipo de imóvel, localização, quartos e
-    orçamento. Devolve {'fragments': [...], 'count': int, 'is_triage': bool}.
-    Nada é inventado: cada fragmento vem literalmente da mensagem."""
+    """Extrai, só do que o cliente escreveu, as categorias da triagem.
+    Devolve {'fields': {categoria: fragmento}, 'fragments': [...],
+    'count': int, 'is_triage': bool}. Nada é inventado."""
     normalized = _normalize(incoming_text)
-    fragments: list = []
+    fields: dict = {}
 
-    intent = None
     if re.search(r"\b(comprar|compra)\b", normalized):
-        intent = "comprar"
+        fields["intent"] = "comprar"
     elif re.search(r"\b(alugar|aluguel)\b", normalized):
-        intent = "alugar"
-    if intent:
-        fragments.append(intent)
+        fields["intent"] = "alugar"
 
-    prop_type = None
     for keyword, label in _PROPERTY_TYPES:
         if re.search(r"\b" + re.escape(keyword) + r"\b", normalized):
-            prop_type = label
+            fields["type"] = label
             break
-    if prop_type:
-        fragments.append(prop_type)
 
-    location = None
     for pattern in _LOCATION_PATTERNS:
-        m = re.search(pattern, incoming_text)
+        m = re.search(pattern, incoming_text, re.IGNORECASE)
         if m:
             location = m.group(1).strip().rstrip(".,;")
-            # "em um apartamento" não é cidade: só aceita nome próprio
-            # (a regex já exige inicial maiúscula), e ignora "em São"
-            # incompleto — o padrão de 1-2 palavras já cobre "São Paulo".
-            if location:
-                fragments.append(f"em {location}")
+            # Corta cauda que nao e nome de lugar ("em São Paulo, 3 quartos"
+            # ja para na virgula; "no bairro Cohab perto..." nao).
+            location = re.split(r"\s+(?:perto|com|de|para|que|ate|até)\s+",
+                                location, flags=re.IGNORECASE)[0].strip()
+            if location and _normalize(location.split()[0]) not in _LOCATION_STOPWORDS:
+                fields["location"] = f"em {location}"
             break
 
-    bedrooms = None
     m = re.search(r"(\d+)\s*(?:quartos?|dormitorios?|qts?)\b", normalized)
-    if m:
-        bedrooms = f"{m.group(1)} quartos"
-        fragments.append(bedrooms)
+    if not m:
+        m = re.search(r"\b(um|dois|duas|tres|quatro|cinco|seis)\s+(?:quartos?|dormitorios?)\b",
+                      normalized)
+        if m:
+            fields["bedrooms"] = f"{_BEDROOM_WORDS[m.group(1)]} quartos"
+    else:
+        fields["bedrooms"] = f"{m.group(1)} quartos"
 
-    budget = None
     m = re.search(r"R\$\s*[\d\.,]+", incoming_text, re.IGNORECASE)
     if m:
-        budget = f"orçamento de {m.group(0)}"
+        fields["budget"] = f"orçamento de {m.group(0)}"
     else:
-        m = re.search(r"ate\s+([\d\.,]+\s*(?:mil)?)", normalized)
+        m = re.search(r"ate\s+([\d\.,]+\s*(?:mil|milhoes|milhão)?)", normalized)
         if m:
-            budget = f"orçamento até {m.group(1).strip()}"
-    if budget:
-        fragments.append(budget)
+            fields["budget"] = f"orçamento até {m.group(1).strip()}"
+        else:
+            m = re.search(r"\b([\d\.,]+\s*(?:mil|milhoes))\b", normalized)
+            if m:
+                fields["budget"] = f"orçamento de {m.group(1).strip()}"
 
-    is_triage = bool(intent or prop_type)
-    return {"fragments": fragments, "count": len(fragments), "is_triage": is_triage}
+    fragments = [fields[k] for k in ("intent", "type", "location", "bedrooms", "budget")
+                 if k in fields]
+    return {"fields": fields, "fragments": fragments, "count": len(fragments),
+            "is_triage": bool(fields.get("intent") or fields.get("type"))}
 
 
-def _triage_reply(incoming_text: str) -> str | None:
+def _notify_broker(sender: str, summary: str, reason: str) -> None:
+    """Avisa o corretor (BROKER_PHONE) com o resumo do lead, uma vez por
+    sessao. Sem BROKER_PHONE, registra no log que NINGUEM foi avisado —
+    o handoff nao e real ate o numero do corretor ser configurado."""
+    sess = _get_session(sender) if sender else None
+    if sess is not None and sess["notified"]:
+        return
+    if sess is not None:
+        sess["notified"] = True
+    broker = _normalize_phone(BROKER_PHONE)  # envio adiado p/ depois da resposta ao cliente
+    if not broker:
+        log.warning("BROKER_NOT_CONFIGURED — lead de %s (%s) NAO avisado a "
+                    "nenhum corretor: %s", sender, reason, summary)
+        return
+    if broker == _normalize_phone(sender):
+        return
+    _pending_broker_notifications.append((broker, sender, summary, reason))
+
+
+_pending_broker_notifications: list = []
+
+
+def _flush_broker_notifications() -> None:
+    while _pending_broker_notifications:
+        broker, sender, summary, reason = _pending_broker_notifications.pop(0)
+        try:
+            send_whatsapp_message(
+                to=broker,
+                body=(f"Novo lead do Radar Imobiliário ({reason}).\n"
+                      f"Cliente: +{sender}\nResumo: {summary}\n"
+                      "Assuma a conversa pelo WhatsApp Business do número comercial."),
+            )
+            log.info("Broker notified about lead %s (%s)", sender, reason)
+        except Exception:
+            log.exception("Failed to notify broker about lead %s", sender)
+
+
+def _triage_reply(incoming_text: str, sender: str = "") -> str | None:
     """Resposta de triagem, ou None se a mensagem não for sobre imóvel.
-    Com 2+ detalhes já informados: resume o que foi entendido e diz que
-    um corretor vai entrar em contato (sem inventar imóveis ou preços).
-    Com 0-1 detalhe: faz as perguntas de qualificação em uma só mensagem."""
+    Acumula detalhes na sessao do remetente; com 2+ detalhes (desta ou de
+    mensagens anteriores) resume, avisa o corretor e direciona. Nunca
+    inventa imóveis nem preços."""
     details = _extract_triage_details(incoming_text)
-    if not details["is_triage"]:
+    sess = _get_session(sender) if sender else None
+    had_session = bool(sess and sess["fields"])
+    if not details["is_triage"] and not (had_session and details["fields"]):
         return None
-    if details["count"] >= 2:
-        understood = ", ".join(details["fragments"])
+    if sess is not None:
+        sess["fields"].update(details["fields"])
+        sess["updated"] = time.time()
+        merged = sess["fields"]
+    else:
+        merged = details["fields"]
+    fragments = [merged[k] for k in ("intent", "type", "location", "bedrooms", "budget")
+                 if k in merged]
+    if len(fragments) >= 2:
+        understood = ", ".join(fragments)
+        if sender:
+            _notify_broker(sender, understood, "triagem")
         return (
             f"Perfeito, anotei: {understood}. "
             "Vou direcionar você para um corretor do Radar Imobiliário, "
@@ -459,12 +551,22 @@ def _triage_reply(incoming_text: str) -> str | None:
     return TRIAGE_QUESTION
 
 
-def agent_reply(incoming_text: str) -> str:
+def _keyword_hit(normalized: str, keyword: str) -> bool:
+    """Palavra inteira, nao substring: 'oi' nao casa dentro de 'dois'."""
+    return re.search(r"\b" + re.escape(_normalize(keyword)) + r"\b", normalized) is not None
+
+
+def agent_reply(incoming_text: str, sender: str = "") -> str:
     """Resposta do agente a partir de knowledge.md + regra de handoff.
     Nunca inventa dados do negocio: secao com [PREENCHER] = 'ainda nao
-    cadastrada' + oferta de humano."""
+    cadastrada' + oferta de humano. Com sender, acumula a triagem na
+    sessao e avisa o corretor (BROKER_PHONE) no handoff/triagem completa."""
     if is_handoff_request(incoming_text):
         log.warning("HUMAN_HANDOFF needed — sender asked for a human: %r", incoming_text)
+        if sender:
+            sess = _get_session(sender)
+            summary = ", ".join(sess["fields"].values()) or "pediu falar com corretor/humano"
+            _notify_broker(sender, summary, "pedido de corretor/humano")
         return HANDOFF_REPLY
 
     # Treinos do dono (training.json) valem mais que knowledge.md.
@@ -476,35 +578,42 @@ def agent_reply(incoming_text: str) -> str:
     sections = load_knowledge()
     normalized = _normalize(incoming_text)
 
-    if normalized.strip() in ("obrigado", "obrigada", "valeu", "obrigado!"):
+    if normalized.strip().strip("!.") in ("obrigado", "obrigada", "valeu"):
         return "Por nada! Se precisar de mais alguma coisa, é só escrever aqui."
 
+    # Topicos diretos (preco, horario...) antes da triagem; a saudacao fica
+    # por ultimo para nao engolir "Oi, quero comprar uma casa...".
+    greeting = None
     for keywords, section_name, label in _TOPIC_RULES:
-        if any(kw in normalized for kw in keywords):
+        if any(_keyword_hit(normalized, kw) for kw in keywords):
+            if section_name == "Saudação":
+                greeting = (section_name, label)
+                continue
             filled = _filled_section(sections, section_name)
-            if filled:
-                return filled
-            return _not_configured(label)
+            return filled if filled else _not_configured(label)
 
-    # Triagem imobiliária: identificar a necessidade e direcionar ao corretor.
-    # Fica depois das regras de preço/horário/saudação, para que uma pergunta
-    # direta ("qual o preço?", "qual o horário?") responda o dado certo
-    # em vez de iniciar a triagem.
-    triage = _triage_reply(incoming_text)
+    triage = _triage_reply(incoming_text, sender=sender)
     if triage is not None:
         return triage
 
-    # FAQ: procura palavra relevante (4+ letras) da mensagem na pergunta.
-    words = [w for w in re.findall(r"[a-z0-9]+", normalized) if len(w) >= 4]
-    for question, answer in _parse_faq(sections):
-        q_norm = _normalize(question)
-        if any(w in q_norm for w in words):
-            if "[PREENCHER" not in answer.upper():
-                return answer
-            return _not_configured("essa resposta")
+    if greeting:
+        filled = _filled_section(sections, greeting[0])
+        return filled if filled else _not_configured(greeting[1])
 
-    # Dicas salvas com "aprender:": ultimo recurso, quando nenhuma outra
-    # regra respondeu — a dica casa com 2+ palavras de 4+ letras.
+    # FAQ: melhor pontuacao por palavras inteiras (4+ letras) em comum;
+    # exige 2+ para nao responder horario a pergunta de cidades.
+    words = {w for w in re.findall(r"[a-z0-9]+", normalized) if len(w) >= 4}
+    best, best_score = None, 1
+    for question, answer in _parse_faq(sections):
+        q_words = {w for w in re.findall(r"[a-z0-9]+", _normalize(question)) if len(w) >= 4}
+        score = len(words & q_words)
+        if score > best_score:
+            best, best_score = answer, score
+    if best is not None:
+        if "[PREENCHER" not in best.upper():
+            return best
+        return _not_configured("essa resposta")
+
     for note in training["notes"]:
         if _matching_words(incoming_text, note) >= 2:
             return note
@@ -676,11 +785,14 @@ def send_whatsapp_message(to: str, body: str) -> dict:
 
 def verify_signature(raw_body: bytes, signature_header: str | None) -> bool:
     """True se a assinatura HMAC-SHA256 com APP_SECRET confere.
-    Se APP_SECRET nao estiver configurado, aceita (com aviso) — util apenas
-    para teste local. Em producao, configure o secret."""
+    Sem APP_SECRET, so aceita em MOCK_SEND=1 (teste local). Em producao
+    sem secret, REJEITA: webhook aberto aceitaria payload forjado."""
     if not APP_SECRET:
-        log.warning("WHATSAPP_APP_SECRET nao configurado — assinatura NAO verificada (apenas para teste local)")
-        return True
+        if MOCK_SEND:
+            log.warning("WHATSAPP_APP_SECRET nao configurado — assinatura NAO verificada (MOCK_SEND=1)")
+            return True
+        log.error("WHATSAPP_APP_SECRET nao configurado em producao — POST /webhook rejeitado")
+        return False
     if not signature_header or not signature_header.startswith("sha256="):
         return False
     expected = hmac.new(APP_SECRET.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
@@ -717,7 +829,12 @@ def process_webhook_payload(payload: dict) -> int:
     replied = 0
     for entry in payload.get("entry", []) or []:
         for change in entry.get("changes", []) or []:
+            # Coexistencia: echoes/historico vem em outros campos — ignorar.
+            if change.get("field") not in (None, "messages"):
+                continue
             value = change.get("value", {}) or {}
+            own_number = _normalize_phone(
+                (value.get("metadata", {}) or {}).get("display_phone_number", ""))
             # Statuses (sent/delivered/read) nao sao mensagens — ignorar.
             if "messages" not in value:
                 continue
@@ -729,6 +846,8 @@ def process_webhook_payload(payload: dict) -> int:
 
                 sender = msg.get("from", "")
                 msg_type = msg.get("type", "")
+                if not sender or _normalize_phone(sender) == own_number:
+                    continue
 
                 # Reacao (emoji) nao pede resposta.
                 if msg_type == "reaction":
@@ -745,15 +864,16 @@ def process_webhook_payload(payload: dict) -> int:
                 else:
                     text = _extract_text(msg)
                     log.info("Incoming from %s (id=%s, type=%s): %r", sender, msg_id, msg_type, text)
-                    if sender == TRAINER_PHONE and _is_trainer_command(text):
+                    if _normalize_phone(sender) == _normalize_phone(TRAINER_PHONE) and _is_trainer_command(text):
                         # Comando de treino: nunca passa pela triagem/fluxo de cliente.
                         reply = handle_trainer_command(text)
                     else:
-                        reply = agent_reply(text) if text else PLACEHOLDER_REPLY
+                        reply = agent_reply(text, sender=sender) if text else PLACEHOLDER_REPLY
 
                 try:
                     send_whatsapp_message(to=sender, body=reply)
                     replied += 1
+                    _flush_broker_notifications()
                 except Exception:
                     log.exception("Failed to send reply to %s", sender)
     return replied
@@ -838,8 +958,9 @@ document.getElementById("sim-form").addEventListener("submit", async (e) => {{
 # ---------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):  # usa logging em vez de stderr cru
-        log.info("%s - %s", self.address_string(), fmt % args)
+    def log_message(self, fmt, *args):  # usa logging; nunca loga tokens da URL
+        msg = re.sub(r"(token=)[^&\s\"]+", r"\1<redacted>", fmt % args)
+        log.info("%s - %s", self.address_string(), msg)
 
     def _send_json(self, status: int, obj: dict) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -906,6 +1027,11 @@ class Handler(BaseHTTPRequestHandler):
                 "mock_send": MOCK_SEND,
                 "phone_number_id_configured": bool(PHONE_NUMBER_ID),
                 "business_account_id_configured": bool(BUSINESS_ACCOUNT_ID),
+                "access_token_configured": bool(ACCESS_TOKEN),
+                "verify_token_configured": bool(VERIFY_TOKEN),
+                "app_secret_configured": bool(APP_SECRET),
+                "broker_phone_configured": bool(_normalize_phone(BROKER_PHONE)),
+                "trainer_token_configured": bool(TRAINER_TOKEN),
                 "knowledge_sections": len(sections),
                 "knowledge_sections_filled": filled,
             })
@@ -928,6 +1054,18 @@ class Handler(BaseHTTPRequestHandler):
 
         self._send_text(404, "Not found")
 
+    def _read_body(self):
+        """Corpo com teto de 1 MB. Devolve bytes, ou None apos responder erro."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send_text(400, "Invalid Content-Length")
+            return None
+        if length < 0 or length > 1_000_000:
+            self._send_text(413, "Payload too large")
+            return None
+        return self.rfile.read(length) if length else b""
+
     def do_POST(self):
         parsed = urlparse(self.path)
         if parsed.path == "/treino":
@@ -935,8 +1073,9 @@ class Handler(BaseHTTPRequestHandler):
             if not _treino_token_ok(qs):
                 self._send_text(403, "Acesso negado — token inválido.")
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length else b""
+            raw = self._read_body()
+            if raw is None:
+                return
             form = parse_qs(raw.decode("utf-8", "replace"))
             action = (form.get("action", [""])[0] or "").strip()
             token = qs.get("token", [""])[0]
@@ -977,8 +1116,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_text(404, "Not found")
             return
 
-        length = int(self.headers.get("Content-Length") or 0)
-        raw_body = self.rfile.read(length) if length else b""
+        raw_body = self._read_body()
+        if raw_body is None:
+            return
 
         if not verify_signature(raw_body, self.headers.get("X-Hub-Signature-256")):
             log.warning("Invalid X-Hub-Signature-256 — rejecting POST /webhook")
