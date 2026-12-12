@@ -25,6 +25,16 @@ Variaveis de ambiente (ver .env.example):
                                    Somente mensagens desse numero usam os comandos de treino.
     TRAINER_TOKEN                  Senha da pagina de treino /treino?token=<TRAINER_TOKEN>.
                                    Sem ele, a pagina devolve 403.
+    AGENT_API_TOKEN                Token da API de gestao /api/v1/* usada pelo
+                                   Muse do cliente (treinamentos, base de
+                                   conhecimento e catalogo com fotos). Se nao
+                                   definido, usa TRAINER_TOKEN. So variavel de
+                                   ambiente; enviado no cabecalho Authorization:
+                                   Bearer <token>, nunca em URL, chat ou log.
+    AGENT_DATA_PATH                Arquivo do catalogo + secoes da base
+                                   publicadas via API (padrao: agent_data.json
+                                   no volume, se houver, senao ao lado deste
+                                   arquivo). Versionado e reversivel.
     TRAINING_CODE                  Codigo secreto opcional do modo de treinamento
                                    no WhatsApp. Se definido, o dono/corretor precisa
                                    enviar "modo treinamento <codigo>" para desbloquear
@@ -127,6 +137,13 @@ TRAINING_PERSISTENT = bool(_volume_path) or bool(os.environ.get("TRAINING_PATH")
 TRAINER_PHONE = os.environ.get("TRAINER_PHONE", "5594996642519")
 BROKER_PHONE = os.environ.get("BROKER_PHONE", "")
 TRAINER_TOKEN = os.environ.get("TRAINER_TOKEN", "")
+# API de gestao (Muse do cliente): token dedicado ou o do treinador.
+AGENT_API_TOKEN = os.environ.get("AGENT_API_TOKEN", "") or TRAINER_TOKEN
+AGENT_DATA_PATH = Path(os.environ.get(
+    "AGENT_DATA_PATH",
+    str(Path(_volume_path) / "agent_data.json") if _volume_path else str(BASE_DIR / "agent_data.json"),
+))
+AGENT_DATA_PERSISTENT = bool(_volume_path) or bool(os.environ.get("AGENT_DATA_PATH"))
 TRAINING_CODE = os.environ.get("TRAINING_CODE", "")
 # Transcricao de audio (treinamento por audio do dono; cliente tambem pode
 # ser atendido a partir da transcricao). Chave so de variavel de ambiente.
@@ -257,9 +274,20 @@ def load_knowledge(path: Path = KNOWLEDGE_PATH) -> dict:
     try:
         mtime = path.stat().st_mtime
     except OSError:
-        return {}
-    if _knowledge_cache["mtime"] == mtime and _knowledge_cache["sections"]:
+        mtime = None
+    try:
+        data_mtime = AGENT_DATA_PATH.stat().st_mtime
+    except OSError:
+        data_mtime = None
+    cache_key = (mtime, data_mtime)
+    if _knowledge_cache["mtime"] == cache_key and _knowledge_cache["sections"]:
         return _knowledge_cache["sections"]
+    if mtime is None:
+        sections = {}
+        sections.update(_knowledge_overrides())
+        _knowledge_cache["mtime"] = cache_key
+        _knowledge_cache["sections"] = sections
+        return sections
     sections: dict = {}
     current = None
     try:
@@ -275,7 +303,10 @@ def load_knowledge(path: Path = KNOWLEDGE_PATH) -> dict:
         elif current is not None:
             sections[current].append(line)
     sections = {k: "\n".join(v).strip() for k, v in sections.items()}
-    _knowledge_cache["mtime"] = mtime
+    # Secoes publicadas pelo Muse do cliente (API de gestao) valem por
+    # cima do arquivo; apagar o override volta ao texto do arquivo.
+    sections.update(_knowledge_overrides())
+    _knowledge_cache["mtime"] = cache_key
     _knowledge_cache["sections"] = sections
     return sections
 
@@ -396,6 +427,289 @@ def _matching_words(text: str, reference: str) -> int:
     ref_words = [w for w in re.findall(r"[a-z0-9]+", _normalize(reference)) if len(w) >= 4]
     incoming = _normalize(text)
     return sum(1 for w in ref_words if w in incoming)
+
+
+# ---------------------------------------------------------------------------
+# Dados publicados pelo Muse do cliente (agent_data.json, em /data)
+# ---------------------------------------------------------------------------
+# Ponte Muse do cliente <-> agente: o Muse da pessoa le a tabela de
+# precos e as fotos na fonte dela (Google Drive dela) e publica aqui, via
+# API de gestao autenticada: catalogo (nome, descricao, preco cadastrado,
+# URL publica da foto) e secoes da base de conhecimento. Tudo versionado
+# com historico reversivel; o agente so usa o que esta cadastrado — preco
+# e foto nunca sao inventados.
+
+_agent_data_cache = {"mtime": None, "data": None}
+_agent_data_lock = threading.RLock()
+_MAX_CATALOG_ITEMS = 200
+_MAX_ITEM_NAME = 120
+_MAX_ITEM_DESC = 1000
+_MAX_PRICE_TEXT = 60
+_MAX_PHOTO_URL = 500
+_MAX_SECTION_TEXT = 4000
+_MAX_TAGS = 20
+
+
+def _empty_agent_data() -> dict:
+    return {"catalog": [], "catalog_version": 0, "knowledge": {},
+            "history": [], "version": 1}
+
+
+def load_agent_data(path: Path = AGENT_DATA_PATH) -> dict:
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return _empty_agent_data()
+    if _agent_data_cache["mtime"] == mtime and _agent_data_cache["data"] is not None:
+        return _agent_data_cache["data"]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        log.warning("agent_data.json invalido em %s — ignorando", path)
+        return _empty_agent_data()
+    data = _empty_agent_data()
+    if isinstance(raw, dict):
+        data["catalog"] = [i for i in (raw.get("catalog") or []) if isinstance(i, dict)]
+        data["catalog_version"] = int(raw.get("catalog_version", 0) or 0)
+        if isinstance(raw.get("knowledge"), dict):
+            data["knowledge"] = {str(k): str(v) for k, v in raw["knowledge"].items()}
+        data["history"] = [h for h in (raw.get("history") or []) if isinstance(h, dict)][-100:]
+    _agent_data_cache["mtime"] = mtime
+    _agent_data_cache["data"] = data
+    return data
+
+
+def save_agent_data(data: dict, path: Path = AGENT_DATA_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        try:
+            path.with_suffix(".json.bak").write_bytes(path.read_bytes())
+        except OSError:
+            pass
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(path)
+    _agent_data_cache["mtime"] = path.stat().st_mtime
+    _agent_data_cache["data"] = data
+    _knowledge_cache["mtime"] = None  # secoes podem ter mudado
+
+
+def _knowledge_overrides() -> dict:
+    return dict(load_agent_data()["knowledge"])
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", _normalize(text)).strip("-")
+    return slug[:60] or "item"
+
+
+def _valid_photo_url(url: str) -> bool:
+    """Foto so de URL publica https valida, sem credencial embutida."""
+    if not url or len(url) > _MAX_PHOTO_URL:
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return (parsed.scheme == "https" and bool(parsed.hostname)
+            and "." in parsed.hostname
+            and not parsed.username and not parsed.password)
+
+
+def validate_catalog_item(raw) -> tuple:
+    """Valida um item do catalogo. Devolve (item_limpo, erro). Preco e o
+    texto cadastrado pelo dono (ex.: 'R$ 350.000'); sem preco, o agente
+    diz 'a negociar' — nunca inventa. Foto so https publica."""
+    if not isinstance(raw, dict):
+        return None, "item deve ser um objeto {name, description, price, photo_url, tags}"
+    name = str(raw.get("name", "")).strip()
+    description = str(raw.get("description", "")).strip()
+    price = raw.get("price", "")
+    if isinstance(price, (int, float)) and not isinstance(price, bool):
+        price = f"R$ {price:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    price = str(price or "").strip()
+    photo_url = str(raw.get("photo_url", "")).strip()
+    tags_raw = raw.get("tags") or []
+    if not isinstance(tags_raw, list) or len(tags_raw) > _MAX_TAGS:
+        return None, f"tags deve ser uma lista de ate {_MAX_TAGS} textos curtos"
+    tags = [str(t).strip()[:60] for t in tags_raw if str(t).strip()]
+    if not (2 <= len(name) <= _MAX_ITEM_NAME):
+        return None, f"name obrigatorio, de 2 a {_MAX_ITEM_NAME} caracteres"
+    if len(description) > _MAX_ITEM_DESC:
+        return None, f"description ate {_MAX_ITEM_DESC} caracteres"
+    if len(price) > _MAX_PRICE_TEXT or (price and not re.search(r"\d", price)):
+        return None, "price deve ser o preco cadastrado pelo dono (ex.: 'R$ 350.000') ou vazio"
+    if photo_url and not _valid_photo_url(photo_url):
+        return None, "photo_url deve ser URL publica https valida (sem login/senha na URL)"
+    for field_text in (name, description, price):
+        violation = _guardrail_violation(field_text)
+        if violation:
+            return None, f"recusado pelos guardrails: {violation}"
+    item_id = _slugify(str(raw.get("id", "")).strip() or name)
+    return {"id": item_id, "name": name, "description": description,
+            "price": price, "photo_url": photo_url, "tags": tags}, ""
+
+
+def publish_catalog(items_raw: list, replace_all: bool) -> tuple:
+    """Publica catalogo (substituir tudo ou upsert por id), com snapshot
+    no historico para reverter. Devolve (resultado, erro)."""
+    if not isinstance(items_raw, list) or not items_raw:
+        return None, "informe 'items' (lista) ou 'item' (objeto)"
+    if len(items_raw) > _MAX_CATALOG_ITEMS:
+        return None, f"catalogo ate {_MAX_CATALOG_ITEMS} itens"
+    items = []
+    for raw in items_raw:
+        item, error = validate_catalog_item(raw)
+        if error:
+            return None, error
+        items.append(item)
+    with _agent_data_lock:
+        data = load_agent_data()
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        data["history"].append({
+            "action": "catalog", "at": now,
+            "catalog": data["catalog"], "catalog_version": data["catalog_version"],
+        })
+        data["history"] = data["history"][-100:]
+        if replace_all:
+            # ids duplicados na lista: vale o ultimo
+            dedup = {}
+            for item in items:
+                dedup[item["id"]] = item
+            data["catalog"] = list(dedup.values())
+        else:
+            by_id = {i["id"]: i for i in data["catalog"]}
+            for item in items:
+                by_id[item["id"]] = item
+            if len(by_id) > _MAX_CATALOG_ITEMS:
+                return None, f"catalogo ate {_MAX_CATALOG_ITEMS} itens"
+            data["catalog"] = list(by_id.values())
+        data["catalog_version"] = int(data["catalog_version"]) + 1
+        for item in data["catalog"]:
+            item.setdefault("updated_at", now)
+        save_agent_data(data)
+        return {"catalog_version": data["catalog_version"],
+                "items": len(data["catalog"])}, ""
+
+
+def delete_catalog_item(item_id: str) -> tuple:
+    with _agent_data_lock:
+        data = load_agent_data()
+        remaining = [i for i in data["catalog"] if i.get("id") != item_id]
+        if len(remaining) == len(data["catalog"]):
+            return None, "item nao encontrado"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        data["history"].append({
+            "action": "catalog", "at": now,
+            "catalog": data["catalog"], "catalog_version": data["catalog_version"],
+        })
+        data["catalog"] = remaining
+        data["catalog_version"] = int(data["catalog_version"]) + 1
+        save_agent_data(data)
+        return {"catalog_version": data["catalog_version"],
+                "items": len(remaining)}, ""
+
+
+def revert_catalog() -> tuple:
+    """Volta o catalogo ao snapshot anterior (reversivel de novo)."""
+    with _agent_data_lock:
+        data = load_agent_data()
+        snapshots = [h for h in data["history"] if h.get("action") == "catalog"]
+        if not snapshots:
+            return None, "nada para reverter"
+        last = snapshots[-1]
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        data["history"].append({
+            "action": "catalog", "at": now,
+            "catalog": data["catalog"], "catalog_version": data["catalog_version"],
+        })
+        data["catalog"] = last.get("catalog") or []
+        data["catalog_version"] = int(data["catalog_version"]) + 1
+        save_agent_data(data)
+        return {"catalog_version": data["catalog_version"],
+                "items": len(data["catalog"])}, ""
+
+
+def publish_knowledge_section(section: str, text: str) -> tuple:
+    section_key = _normalize(section.strip())
+    text = (text or "").strip()
+    if not section_key or len(section_key) > 80:
+        return None, "nome da secao obrigatorio (ate 80 caracteres)"
+    if not text or len(text) > _MAX_SECTION_TEXT:
+        return None, f"texto da secao obrigatorio, ate {_MAX_SECTION_TEXT} caracteres"
+    if "[preencher" in _normalize(text):
+        return None, "texto incompleto de cadastro ([PREENCHER]) nao e publicado"
+    violation = _guardrail_violation(text)
+    if violation:
+        return None, f"recusado pelos guardrails: {violation}"
+    with _agent_data_lock:
+        data = load_agent_data()
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        data["history"].append({
+            "action": "knowledge", "at": now, "section": section_key,
+            "previous": data["knowledge"].get(section_key),
+        })
+        data["history"] = data["history"][-100:]
+        data["knowledge"][section_key] = text
+        save_agent_data(data)
+        return {"section": section_key, "chars": len(text)}, ""
+
+
+def delete_knowledge_section(section: str) -> tuple:
+    section_key = _normalize(section.strip())
+    with _agent_data_lock:
+        data = load_agent_data()
+        if section_key not in data["knowledge"]:
+            return None, "secao publicada nao encontrada (o texto do arquivo continua valendo)"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        data["history"].append({
+            "action": "knowledge", "at": now, "section": section_key,
+            "previous": data["knowledge"].pop(section_key),
+        })
+        save_agent_data(data)
+        return {"section": section_key, "reverted_to_file": True}, ""
+
+
+def _catalog_match(incoming_text: str) -> dict | None:
+    """Item do catalogo que casa com a mensagem, ou None. Exige sinal
+    distintivo (nome, ou tags) para nao despejar catalogo em qualquer
+    pergunta generica de preco."""
+    catalog = load_agent_data()["catalog"]
+    if not catalog:
+        return None
+    normalized = _normalize(incoming_text)
+    best, best_score = None, 0
+    for item in catalog:
+        score = 0
+        name_norm = _normalize(item.get("name", ""))
+        if name_norm and name_norm in normalized:
+            score += 10
+        else:
+            score += _matching_words(incoming_text, item.get("name", ""))
+        for tag in item.get("tags") or []:
+            tag_norm = _normalize(tag)
+            if tag_norm and re.search(r"\b" + re.escape(tag_norm) + r"\b", normalized):
+                score += 3
+        if score > best_score:
+            best, best_score = item, score
+    if best is not None and best_score >= 3:
+        return best
+    return None
+
+
+def _catalog_reply(item: dict) -> str:
+    """Resposta so com dados cadastrados; sem preco cadastrado, 'a
+    negociar' — nunca inventa valor nem caracteristica."""
+    lines = [f"Temos este cadastrado: {item['name']}."]
+    if item.get("description"):
+        lines.append(item["description"])
+    if item.get("price"):
+        lines.append(f"Valor cadastrado: {item['price']}.")
+    else:
+        lines.append("O valor é a negociar — um corretor confirma com você.")
+    lines.append("Quer que um corretor continue o atendimento sobre ele? "
+                 "É só escrever 'falar com um corretor'.")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -729,6 +1043,19 @@ def agent_reply(incoming_text: str, sender: str = "") -> str:
     return reply
 
 
+def agent_reply_media(incoming_text: str, sender: str = "") -> tuple:
+    """(texto, foto) — foto e (url_publica, legenda) quando a resposta e
+    de um item do catalogo com foto cadastrada; senao None. A foto so sai
+    junto da resposta do item, nunca em conversa generica."""
+    reply = agent_reply(incoming_text, sender=sender)
+    item = _catalog_match(incoming_text)
+    if item and item.get("photo_url") and item["name"] in reply \
+            and "cadastrado" in reply:
+        caption = item["name"] + (f" — {item['price']}" if item.get("price") else "")
+        return reply, (item["photo_url"], caption[:1024])
+    return reply, None
+
+
 def _agent_reply_base(incoming_text: str, sender: str = "") -> str:
     """Resposta do agente a partir de knowledge.md + regra de handoff.
     Nunca inventa dados do negocio: secao com [PREENCHER] = 'ainda nao
@@ -756,6 +1083,13 @@ def _agent_reply_base(incoming_text: str, sender: str = "") -> str:
             best_pair, best_score = pair, score
     if best_pair is not None:
         return best_pair["a"]
+
+    # Catalogo publicado pelo Muse do cliente: item casado responde so
+    # com dados cadastrados (e foto, via agent_reply_media). Sem casamento,
+    # comportamento normal — nada e inventado fora do cadastro.
+    item = _catalog_match(incoming_text)
+    if item is not None:
+        return _catalog_reply(item)
 
     sections = load_knowledge()
     normalized = _normalize(incoming_text)
@@ -986,6 +1320,25 @@ def _is_trainer_command(text: str) -> bool:
     )
 
 
+def _undo_training() -> str:
+    """Desfaz a ultima mudanca de treino (WhatsApp ou API de gestao)."""
+    with _training_lock:
+        data = load_training()
+        if not data["history"]:
+            return "Nada para desfazer."
+        entry = data["history"].pop()
+        pair = _clean_pair(entry.get("pair", {}))
+        if entry.get("action") == "added":
+            data["pairs"] = [p for p in data["pairs"]
+                             if _normalize(p["q"]) != _normalize(pair["q"])]
+            save_training(data)
+            return f"Desfeito ✅ Apaguei o último treino aprendido: \"{pair['q']}\"."
+        data["pairs"] = [p for p in data["pairs"] if _normalize(p["q"]) != _normalize(pair["q"])]
+        data["pairs"].append(pair)
+        save_training(data)
+        return f"Desfeito ✅ Restaurei o treino: \"{pair['q']}\" -> \"{pair['a']}\"."
+
+
 def handle_trainer_command(text: str, sender: str = "") -> str:
     with _training_lock:
         return _handle_trainer_command_locked(text, sender=sender)
@@ -1028,20 +1381,7 @@ def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
     if n in ("desfazer", "desfaz", "desfaz isso", "desfazer ultimo treino",
              "desfazer último treino", "desfaz o ultimo treino",
              "desfaz o último treino"):
-        data = load_training()
-        if not data["history"]:
-            return "Nada para desfazer."
-        entry = data["history"].pop()
-        pair = _clean_pair(entry.get("pair", {}))
-        if entry.get("action") == "added":
-            data["pairs"] = [p for p in data["pairs"]
-                             if _normalize(p["q"]) != _normalize(pair["q"])]
-            save_training(data)
-            return f"Desfeito ✅ Apaguei o último treino aprendido: \"{pair['q']}\"."
-        data["pairs"] = [p for p in data["pairs"] if _normalize(p["q"]) != _normalize(pair["q"])]
-        data["pairs"].append(pair)
-        save_training(data)
-        return f"Desfeito ✅ Restaurei o treino: \"{pair['q']}\" -> \"{pair['a']}\"."
+        return _undo_training()
 
     m = re.match(r"(?i)^(?:treinar\s+)?(?:apagar|apaga|excluir|exclui|remover|remove)\s+(?:o\s+)?(?:treinamento\s+|treino\s+)?(?:número\s+|numero\s+)?(\S+)\s*$", stripped)
     if m and any(v in n for v in ("apagar", "apaga", "excluir", "exclui", "remover", "remove")):
@@ -1414,21 +1754,22 @@ def _has_pending_audio_confirmation(sender: str, text: str) -> bool:
         "nao", "não", "cancela", "cancelar")
 
 
-def handle_client_audio(media_id: str, sender: str) -> str:
+def handle_client_audio(media_id: str, sender: str) -> tuple:
     """Audio de cliente final: atendimento normal, sem revelar treinamento.
     Com transcricao configurada, atende a partir do que foi dito (comandos
-    de treino na fala NAO sao executados); sem ela, pede texto."""
+    de treino na fala NAO sao executados); sem ela, pede texto.
+    Devolve (texto, foto_ou_None), como agent_reply_media."""
     if not transcription_configured():
-        return MEDIA_REPLY
+        return MEDIA_REPLY, None
     try:
         data, mime_type = download_media(media_id)
         transcript = transcribe_audio(data, mime_type)
     except AudioError:
-        return MEDIA_REPLY
+        return MEDIA_REPLY, None
     finally:
         data = b""
     log.info("Audio de cliente transcrito (%d caracteres)", len(transcript))
-    return agent_reply(transcript, sender=sender)
+    return agent_reply_media(transcript, sender=sender)
 
 
 # ---------------------------------------------------------------------------
@@ -1459,6 +1800,38 @@ def send_whatsapp_message(to: str, body: str) -> dict:
             "para enviar mensagens (ou use MOCK_SEND=1 para testar)."
         )
 
+    return _post_graph_message(payload, to)
+
+
+def send_whatsapp_image(to: str, link: str, caption: str = "") -> dict:
+    """Envia foto por link publico (Graph API type=image). A URL e a
+    cadastrada no catalogo pelo dono/Muse do cliente — nunca inventada.
+    Em MOCK_SEND=1, grava no log mock como os textos."""
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "image",
+        "image": {"link": link, "caption": caption},
+    }
+    if MOCK_SEND:
+        record = {"to": to, "body": caption, "mock": True, "payload": payload,
+                  "image_link": link}
+        with MOCK_SEND_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        log.info("[MOCK SEND IMAGE] to=%s link=%s", to, link)
+        return {"messages": [{"id": "wamid.MOCKIMG"}], "mock": True}
+    if not _valid_photo_url(link):
+        raise ValueError("photo_url invalida para envio")
+    return _post_graph_message(payload, to)
+
+
+def _post_graph_message(payload: dict, to: str) -> dict:
+    if not PHONE_NUMBER_ID or not ACCESS_TOKEN:
+        raise RuntimeError(
+            "WHATSAPP_PHONE_NUMBER_ID e WHATSAPP_ACCESS_TOKEN sao obrigatorios "
+            "para enviar mensagens (ou use MOCK_SEND=1 para testar)."
+        )
     url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{PHONE_NUMBER_ID}/messages"
     req = Request(
         url,
@@ -1559,6 +1932,7 @@ def process_webhook_payload(payload: dict) -> int:
                     log.warning("Rate limit atingido para %s — mensagem %s ignorada (sem resposta)", sender, msg_id)
                     continue
 
+                photo = None
                 if msg_type == "audio":
                     media_id = (msg.get("audio", {}) or {}).get("id", "")
                     if _is_authorized_trainer(sender):
@@ -1566,7 +1940,7 @@ def process_webhook_payload(payload: dict) -> int:
                         reply = handle_owner_audio(media_id, sender)
                     else:
                         log.info("Audio de cliente %s (id=%s)", sender, msg_id)
-                        reply = handle_client_audio(media_id, sender)
+                        reply, photo = handle_client_audio(media_id, sender)
                 elif msg_type in MEDIA_TYPES:
                     log.info("Media message from %s (id=%s, type=%s) — replying with media notice", sender, msg_id, msg_type)
                     reply = MEDIA_REPLY
@@ -1579,11 +1953,19 @@ def process_webhook_payload(payload: dict) -> int:
                     elif _is_authorized_trainer(sender) and _is_trainer_command(text):
                         # Comando de treinamento: nunca passa pelo fluxo de cliente.
                         reply = handle_trainer_command(text, sender=sender)
+                    elif text:
+                        reply, photo = agent_reply_media(text, sender=sender)
                     else:
-                        reply = agent_reply(text, sender=sender) if text else PLACEHOLDER_REPLY
+                        reply = PLACEHOLDER_REPLY
 
                 try:
                     send_whatsapp_message(to=sender, body=reply)
+                    if photo:
+                        try:
+                            send_whatsapp_image(to=sender, link=photo[0],
+                                                caption=photo[1])
+                        except Exception:
+                            log.exception("Failed to send catalog photo to %s", sender)
                     replied += 1
                     _flush_broker_notifications()
                 except Exception:
@@ -1666,6 +2048,142 @@ document.getElementById("sim-form").addEventListener("submit", async (e) => {{
 
 
 # ---------------------------------------------------------------------------
+# API de gestao (Muse do cliente <-> agente) — /api/v1/*
+# ---------------------------------------------------------------------------
+# O Muse da pessoa usa os recursos que ja tem (Drive, planilhas, fotos,
+# documentos, pesquisa) e publica o resultado aqui; nos entramos so com a
+# inteligencia do agente (treinamento, atendimento, guardrails). Nada de
+# duplicar capacidade do Muse no servidor.
+# Autenticacao: Authorization: Bearer <AGENT_API_TOKEN> (ou X-Agent-Token).
+# Token so de variavel de ambiente, comparacao segura, nunca logado.
+# Sem token configurado, a API responde 503 (fail-closed).
+
+_api_history: dict = {}  # ip -> timestamps (rate limit da API)
+_API_RATE_PER_MINUTE = 120
+
+
+def _api_rate_limited(ip: str) -> bool:
+    now = time.monotonic()
+    history = [t for t in _api_history.get(ip, []) if now - t < 60]
+    if len(history) >= _API_RATE_PER_MINUTE:
+        _api_history[ip] = history
+        return True
+    history.append(now)
+    _api_history[ip] = history
+    return False
+
+
+def _api_token_ok(headers) -> bool:
+    if not AGENT_API_TOKEN:
+        return False
+    auth = headers.get("Authorization", "") or ""
+    presented = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+    if not presented:
+        presented = (headers.get("X-Agent-Token", "") or "").strip()
+    return bool(presented) and hmac.compare_digest(presented, AGENT_API_TOKEN)
+
+
+def api_dispatch(method: str, path: str, payload) -> tuple:
+    """Roteia a API de gestao. Devolve (status_http, objeto_json).
+    payload e o JSON ja decodificado (dict) ou None."""
+    parts = [p for p in path.split("/") if p]  # ['api', 'v1', recurso, id?]
+    if len(parts) < 3 or parts[:2] != ["api", "v1"]:
+        return 404, {"error": "rota nao encontrada"}
+    resource = parts[2]
+    item_id = parts[3] if len(parts) > 3 else ""
+    body = payload if isinstance(payload, dict) else {}
+
+    if resource == "status" and method == "GET":
+        data = load_agent_data()
+        return 200, {
+            "status": "ok",
+            "trainings": len(load_training()["pairs"]),
+            "catalog_items": len(data["catalog"]),
+            "catalog_version": data["catalog_version"],
+            "knowledge_sections_published": sorted(data["knowledge"].keys()),
+            "data_persistent": AGENT_DATA_PERSISTENT and TRAINING_PERSISTENT,
+        }
+
+    if resource == "trainings":
+        if method == "GET" and not item_id:
+            pairs = load_training()["pairs"]
+            return 200, {"trainings": [
+                {"index": i + 1, "id": p["id"], "q": p["q"], "a": p["a"],
+                 "replace": p["replace"], "version": p["version"],
+                 "created_at": p["created_at"]} for i, p in enumerate(pairs)]}
+        if method == "POST" and not item_id:
+            q = str(body.get("q", "")).strip()
+            a = str(body.get("a", "")).strip()
+            if not q or not a:
+                return 422, {"error": "informe 'q' (pergunta/gatilho) e 'a' (resposta)"}
+            result = _add_training_pair(q, a, author="api",
+                                        replace=bool(body.get("replace", False)))
+            if result.startswith(("Não salvei", "Faltou", "Texto muito longo", "Limite")):
+                return 422, {"error": result}
+            return 200, {"ok": True, "message": result,
+                         "trainings": len(load_training()["pairs"])}
+        if method == "POST" and item_id == "undo":
+            return 200, {"ok": True, "message": _undo_training()}
+        if method == "DELETE" and item_id:
+            with _training_lock:
+                data = load_training()
+                idx = next((i for i, p in enumerate(data["pairs"])
+                            if p["id"] == item_id), None)
+                if idx is None and item_id.isdigit() \
+                        and 1 <= int(item_id) <= len(data["pairs"]):
+                    idx = int(item_id) - 1
+                if idx is None:
+                    return 404, {"error": "treinamento nao encontrado"}
+                removed = data["pairs"].pop(idx)
+                data["history"].append({
+                    "action": "deleted",
+                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "pair": removed,
+                })
+                save_training(data)
+            return 200, {"ok": True, "deleted": removed["q"],
+                         "trainings": len(load_training()["pairs"])}
+
+    if resource == "knowledge":
+        if method == "GET" and not item_id:
+            sections = load_knowledge()
+            published = load_agent_data()["knowledge"]
+            return 200, {"sections": [
+                {"section": name, "text": text,
+                 "source": "api" if name in published else "arquivo"}
+                for name, text in sorted(sections.items())]}
+        section = item_id.replace("-", " ")
+        if method == "PUT" and item_id:
+            result, error = publish_knowledge_section(section, str(body.get("text", "")))
+            return (422, {"error": error}) if error else (200, {"ok": True, **result})
+        if method == "DELETE" and item_id:
+            result, error = delete_knowledge_section(section)
+            return (404, {"error": error}) if error else (200, {"ok": True, **result})
+
+    if resource == "catalog":
+        if method == "GET" and not item_id:
+            data = load_agent_data()
+            return 200, {"catalog_version": data["catalog_version"],
+                         "items": data["catalog"]}
+        if method == "POST" and not item_id:
+            if isinstance(body.get("items"), list):
+                result, error = publish_catalog(body["items"], replace_all=True)
+            elif isinstance(body.get("item"), dict):
+                result, error = publish_catalog([body["item"]], replace_all=False)
+            else:
+                return 422, {"error": "informe 'items' (substituir catalogo) ou 'item' (adicionar/atualizar um)"}
+            return (422, {"error": error}) if error else (200, {"ok": True, **result})
+        if method == "POST" and item_id == "revert":
+            result, error = revert_catalog()
+            return (409, {"error": error}) if error else (200, {"ok": True, **result})
+        if method == "DELETE" and item_id:
+            result, error = delete_catalog_item(item_id)
+            return (404, {"error": error}) if error else (200, {"ok": True, **result})
+
+    return 404, {"error": "rota nao encontrada"}
+
+
+# ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
 
@@ -1717,8 +2235,48 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _handle_api(self, method: str) -> None:
+        parsed = urlparse(self.path)
+        if _api_rate_limited(self.client_address[0]):
+            self._send_json(429, {"error": "muitas requisicoes; aguarde um minuto"})
+            return
+        if not AGENT_API_TOKEN:
+            self._send_json(503, {"error": "API de gestao nao configurada (AGENT_API_TOKEN)"})
+            return
+        if not _api_token_ok(self.headers):
+            log.warning("API de gestao: token invalido de %s", self.client_address[0])
+            self._send_json(401, {"error": "token invalido ou ausente"})
+            return
+        payload = None
+        if method in ("POST", "PUT"):
+            raw = self._read_body()
+            if raw is None:
+                return
+            try:
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._send_json(400, {"error": "JSON invalido"})
+                return
+        status, obj = api_dispatch(method, parsed.path, payload)
+        self._send_json(status, obj)
+
+    def do_PUT(self):
+        if urlparse(self.path).path.startswith("/api/"):
+            self._handle_api("PUT")
+            return
+        self._send_text(404, "Not found")
+
+    def do_DELETE(self):
+        if urlparse(self.path).path.startswith("/api/"):
+            self._handle_api("DELETE")
+            return
+        self._send_text(404, "Not found")
+
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/"):
+            self._handle_api("GET")
+            return
         if parsed.path in ("/privacidade", "/termos"):
             self._send_html(200, "privacidade.html" if parsed.path == "/privacidade" else "termos.html")
             return
@@ -1749,6 +2307,10 @@ class Handler(BaseHTTPRequestHandler):
                 "training_code_configured": bool(TRAINING_CODE),
                 "transcription_configured": transcription_configured(),
                 "transcription_provider": TRANSCRIPTION_PROVIDER,
+                "agent_api_configured": bool(AGENT_API_TOKEN),
+                "catalog_items": len(load_agent_data()["catalog"]),
+                "catalog_version": load_agent_data()["catalog_version"],
+                "agent_data_persistent": AGENT_DATA_PERSISTENT,
                 "knowledge_sections": len(sections),
                 "knowledge_sections_filled": filled,
             })
@@ -1785,6 +2347,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/"):
+            self._handle_api("POST")
+            return
         if parsed.path == "/treino":
             qs = parse_qs(parsed.query)
             if not _treino_token_ok(qs):

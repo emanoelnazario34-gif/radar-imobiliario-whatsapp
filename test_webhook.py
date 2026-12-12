@@ -76,10 +76,12 @@ PORT = 8765
 PORT_FILLED = 8766
 PORT_TRAINER = 8767
 PORT_BROKER = 8768
+PORT_API = 8769
 BASE_URL = f"http://127.0.0.1:{PORT}"
 BASE_URL_FILLED = f"http://127.0.0.1:{PORT_FILLED}"
 BASE_URL_TRAINER = f"http://127.0.0.1:{PORT_TRAINER}"
 BASE_URL_BROKER = f"http://127.0.0.1:{PORT_BROKER}"
+BASE_URL_API = f"http://127.0.0.1:{PORT_API}"
 TRAINER = "5594996642519"
 
 VERIFY_TOKEN = "test_verify_123456"
@@ -173,7 +175,7 @@ def wait_up(base):
 
 def start_server(port, mock_log, knowledge_path=None, log_file=None,
                    trainer_token=None, training_path=None, rate_limit="5",
-                   broker_phone=None, app_secret=APP_SECRET):
+                   broker_phone=None, app_secret=APP_SECRET, agent_data_path=None, agent_api_token=None):
     env = dict(os.environ)
     env.update({
         "PORT": str(port),
@@ -196,6 +198,9 @@ def start_server(port, mock_log, knowledge_path=None, log_file=None,
         env["TRAINING_PATH"] = str(training_path)
     if broker_phone:
         env["BROKER_PHONE"] = broker_phone
+    if agent_data_path:
+        env["AGENT_DATA_PATH"] = str(agent_data_path)
+    env["AGENT_API_TOKEN"] = agent_api_token or ""
     proc = subprocess.Popen(
         [sys.executable, str(SERVER)],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -908,6 +913,119 @@ def main():
                       f"({_body!r})")
         finally:
             os.environ.clear(); os.environ.update(_saved_env)
+
+        # --- Setimo servidor: ponte Muse do cliente (API de gestao) ---
+        mock_log7 = tmp / "mock_sent7.jsonl"
+        training7 = tmp / "training7.json"
+        agent_data7 = tmp / "agent_data7.json"
+        api_token7 = "test_api_token_ponte_123"
+        proc7 = start_server(PORT_API, mock_log7, training_path=training7,
+                             rate_limit="100", agent_data_path=agent_data7,
+                             agent_api_token=api_token7)
+        try:
+            check("Setimo servidor (API de gestao) sobe", wait_up(BASE_URL_API))
+
+            def api(method, path, payload=None, token=api_token7):
+                headers = {"Content-Type": "application/json"}
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                body = json.dumps(payload).encode() if payload is not None else None
+                status, raw = http(BASE_URL_API, method, path, body=body, headers=headers)
+                try:
+                    return status, json.loads(raw)
+                except Exception:
+                    return status, {}
+
+            status, _ = api("GET", "/api/v1/status", token=None)
+            check("API sem token devolve 401", status == 401, f"(status={status})")
+            status, _ = api("GET", "/api/v1/status", token="token-errado")
+            check("API com token errado devolve 401", status == 401, f"(status={status})")
+            status, obj = api("GET", "/api/v1/status")
+            check("API com token devolve status", status == 200 and obj.get("catalog_items") == 0,
+                  f"(status={status} obj={obj})")
+
+            status, obj = api("POST", "/api/v1/trainings",
+                              {"q": "condominio", "a": "O condomínio é pago pelo proprietário."})
+            check("API adiciona treinamento", status == 200 and obj.get("trainings") == 1,
+                  f"(status={status} obj={obj})")
+            status, obj = api("POST", "/api/v1/trainings",
+                              {"q": "financiamento", "a": "garantia total de aprovação"})
+            check("API recusa treinamento que fura guardrail", status == 422,
+                  f"(status={status} obj={obj})")
+            status, obj = api("GET", "/api/v1/trainings")
+            check("API lista treinamentos", status == 200
+                  and obj["trainings"][0]["q"] == "condominio", f"(obj={obj})")
+
+            status, obj = api("PUT", "/api/v1/knowledge/horario-de-atendimento",
+                              {"text": "Atendemos todos os dias, das 8h às 20h."})
+            check("API publica secao da base", status == 200, f"(status={status} obj={obj})")
+            post_webhook(BASE_URL_API, meta_payload("wamid.API1", "5511800000101",
+                                                    "Qual o horario de atendimento?"))
+            sent7 = read_mock_log(mock_log7)
+            check("Secao publicada via API vale no atendimento",
+                  sent7 and "das 8h às 20h" in sent7[-1]["body"], f"(sent={sent7})")
+            status, obj = api("DELETE", "/api/v1/knowledge/horario-de-atendimento")
+            check("API reverte secao publicada", status == 200 and obj.get("reverted_to_file"),
+                  f"(status={status} obj={obj})")
+
+            item = {"name": "Casa Jardim América", "description": "Casa de 3 quartos com quintal.",
+                    "price": "R$ 350.000", "photo_url": "https://example.com/fotos/casa-jardim.jpg",
+                    "tags": ["jardim america", "casa jardim"]}
+            status, obj = api("POST", "/api/v1/catalog", {"item": item})
+            check("API publica item do catalogo", status == 200 and obj.get("items") == 1,
+                  f"(status={status} obj={obj})")
+            status, obj = api("POST", "/api/v1/catalog",
+                              {"item": {**item, "id": "x", "photo_url": "http://example.com/f.jpg"}})
+            check("API recusa foto sem https", status == 422, f"(status={status} obj={obj})")
+            status, obj = api("POST", "/api/v1/catalog",
+                              {"item": {**item, "id": "y", "price": "garantia total"}})
+            check("API recusa preco fora do cadastro/guardrail", status == 422,
+                  f"(status={status} obj={obj})")
+
+            post_webhook(BASE_URL_API, meta_payload("wamid.API2", "5511800000102",
+                                                    "Tem foto da casa no Jardim América? Qual o valor?"))
+            sent7 = read_mock_log(mock_log7)
+            texts7 = [s for s in sent7 if s["to"] == "5511800000102"]
+            check("Atendimento casa item e responde preco cadastrado",
+                  any("Casa Jardim América" in s["body"] and "R$ 350.000" in s["body"]
+                      for s in texts7), f"(sent={texts7})")
+            check("Atendimento envia foto cadastrada do item",
+                  any(s.get("image_link") == "https://example.com/fotos/casa-jardim.jpg"
+                      for s in texts7), f"(sent={texts7})")
+            post_webhook(BASE_URL_API, meta_payload("wamid.API3", "5511800000103",
+                                                    "Qual é o preço dos imóveis?"))
+            sent7 = read_mock_log(mock_log7)
+            check("Preco generico nao inventa nem despeja catalogo",
+                  "a negociar" in sent7[-1]["body"] and "350" not in sent7[-1]["body"],
+                  f"(sent={sent7[-1]})")
+
+            status, obj = api("POST", "/api/v1/catalog",
+                              {"items": [{**item, "price": "R$ 340.000"}]})
+            check("API substitui catalogo (nova versao)", status == 200
+                  and obj.get("catalog_version", 0) >= 2, f"(obj={obj})")
+            status, obj = api("POST", "/api/v1/catalog/revert")
+            status2, obj2 = api("GET", "/api/v1/catalog")
+            check("Reversao do catalogo volta ao preco anterior",
+                  status == 200 and obj2["items"][0]["price"] == "R$ 350.000",
+                  f"(obj={obj} obj2={obj2})")
+            check("Catalogo e treinos persistem em arquivo (/data)",
+                  agent_data7.exists() and training7.exists()
+                  and json.loads(agent_data7.read_text())["catalog"][0]["name"] == "Casa Jardim América")
+            status, obj = api("DELETE", "/api/v1/catalog/casa-jardim-america")
+            check("API apaga item do catalogo", status == 200 and obj.get("items") == 0,
+                  f"(status={status} obj={obj})")
+            status, obj = api("DELETE", "/api/v1/trainings/1")
+            check("API apaga treinamento", status == 200 and obj.get("trainings") == 0,
+                  f"(status={status} obj={obj})")
+            status, obj = api("POST", "/api/v1/trainings/undo")
+            check("API desfaz apagamento de treinamento", status == 200
+                  and "Restaurei" in obj.get("message", ""), f"(obj={obj})")
+        finally:
+            proc7.terminate()
+            try:
+                proc7.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc7.kill()
 
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:
