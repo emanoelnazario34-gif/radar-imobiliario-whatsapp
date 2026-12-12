@@ -29,6 +29,21 @@ Variaveis de ambiente (ver .env.example):
                                    no WhatsApp. Se definido, o dono/corretor precisa
                                    enviar "modo treinamento <codigo>" para desbloquear
                                    os comandos por 30 minutos. Nunca registrar o valor.
+    TRANSCRIPTION_PROVIDER         Provedor de transcricao de audio: "groq"
+                                   (padrao, Whisper, plano gratuito sem cartao)
+                                   ou "openai". Ambos usam endpoint compativel
+                                   com OpenAI (/audio/transcriptions).
+    TRANSCRIPTION_API_KEY          Chave do provedor de transcricao. Tambem
+                                   aceita GROQ_API_KEY / OPENAI_API_KEY conforme
+                                   o provedor. So variavel de ambiente — nunca
+                                   em codigo, log ou chat. Sem chave, audio do
+                                   dono recebe explicacao honesta (nunca finge
+                                   que ouviu) e o treino segue por texto.
+    TRANSCRIPTION_MODEL            Modelo (padrao: whisper-large-v3-turbo no
+                                   Groq; gpt-transcribe na OpenAI).
+    TRANSCRIPTION_BASE_URL         Base da API (padrao conforme o provedor).
+    AUDIO_MAX_BYTES                Teto do audio baixado (padrao 16 MB, o
+                                   limite de audio do WhatsApp).
     RAILWAY_VOLUME_MOUNT_PATH      Se houver volume Railway montado, training.json
                                    fica nele por padrao (persistente entre deploys).
                                    Sem volume, TRAINING_PATH deve apontar para disco
@@ -113,6 +128,28 @@ TRAINER_PHONE = os.environ.get("TRAINER_PHONE", "5594996642519")
 BROKER_PHONE = os.environ.get("BROKER_PHONE", "")
 TRAINER_TOKEN = os.environ.get("TRAINER_TOKEN", "")
 TRAINING_CODE = os.environ.get("TRAINING_CODE", "")
+# Transcricao de audio (treinamento por audio do dono; cliente tambem pode
+# ser atendido a partir da transcricao). Chave so de variavel de ambiente.
+TRANSCRIPTION_PROVIDER = os.environ.get("TRANSCRIPTION_PROVIDER", "groq").strip().lower()
+TRANSCRIPTION_API_KEY = (
+    os.environ.get("TRANSCRIPTION_API_KEY", "")
+    or (os.environ.get("GROQ_API_KEY", "") if TRANSCRIPTION_PROVIDER == "groq" else "")
+    or (os.environ.get("OPENAI_API_KEY", "") if TRANSCRIPTION_PROVIDER == "openai" else "")
+)
+_TRANSCRIPTION_DEFAULTS = {
+    "groq": ("https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
+    "openai": ("https://api.openai.com/v1", "gpt-transcribe"),
+}
+_default_base, _default_model = _TRANSCRIPTION_DEFAULTS.get(
+    TRANSCRIPTION_PROVIDER, _TRANSCRIPTION_DEFAULTS["groq"])
+TRANSCRIPTION_BASE_URL = os.environ.get("TRANSCRIPTION_BASE_URL", _default_base).rstrip("/")
+TRANSCRIPTION_MODEL = os.environ.get("TRANSCRIPTION_MODEL", _default_model)
+try:
+    AUDIO_MAX_BYTES = int(os.environ.get("AUDIO_MAX_BYTES", str(16 * 1024 * 1024)))
+except ValueError:
+    AUDIO_MAX_BYTES = 16 * 1024 * 1024
+AUDIO_DOWNLOAD_TIMEOUT = 30
+TRANSCRIPTION_TIMEOUT = 60
 LOG_FILE = Path(os.environ.get("LOG_FILE", str(BASE_DIR / "whatsapp-agent.log")))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 try:
@@ -809,7 +846,10 @@ TRAINER_HELP = (
     "• desfazer — desfaz o último treino aprendido/apagado/substituído\n"
     "• treinar simular: mensagem — mostra como o agente responderia\n"
     "• aprender: texto — salva uma dica para quando ele não souber responder\n"
-    "• ajuda treinamento — mostra esta ajuda"
+    "• ajuda treinamento — mostra esta ajuda\n"
+    "🎤 Quer treinar FALANDO, de graça? Toque no microfone do teclado do "
+    "WhatsApp, dite o comando (\"quando perguntarem sobre sábado, responde "
+    "que atendemos de manhã\") e envie — chega como texto e eu aprendo na hora."
 )
 
 _MAX_TRIGGER = 300
@@ -875,6 +915,8 @@ def _add_training_pair_locked(q: str, a: str, author: str = "", replace: bool = 
     """Salva/atualiza um treino com metadados e historico reversivel.
     Devolve a confirmacao (ou a recusa gentil) para enviar ao dono."""
     q, a = q.strip().strip('"“”'), a.strip().strip('"“”')
+    # Ditado repete palavra ("sábado sábado"): gatilho sem repeticao seguida.
+    q = re.sub(r"(?i)\b(\w+)(?:\s+\1\b)+", r"\1", q)
     if not q or not a:
         return "Faltou a pergunta ou a resposta. Exemplo: treinar: quando perguntarem sobre sábado, responda que atendemos de manhã."
     if len(q) > _MAX_TRIGGER or len(a) > _MAX_ANSWER:
@@ -917,20 +959,30 @@ def _add_training_pair_locked(q: str, a: str, author: str = "", replace: bool = 
 
 
 def _is_trainer_command(text: str) -> bool:
-    n = _normalize(text).strip()
+    # Ditado por voz do teclado chega como texto, as vezes com muleta de
+    # fala ("ó, quando perguntarem...") — limpar antes de reconhecer.
+    n = _normalize(_strip_speech_fillers(text)).strip()
     return (
         n in ("treinar", "ajuda", "ajuda treinamento", "menu treinamento",
               "modo treinamento", "listar treinamentos", "listar treinos",
               "desfazer", "treinar listar", "ver treinamentos", "ver treinos")
         or n.startswith(("treinar ", "treinar:", "treina:", "treina ",
                          "aprender:", "aprender ", "corrigir:", "corrigir ",
+                         "corrige", "corrija",
                          "modo treinamento ", "apagar treinamento",
                          "apagar treino", "apaga o treinamento", "apaga o treino",
                          "excluir treinamento", "excluir treino",
                          "remover treinamento", "remover treino",
                          "listar treinamento", "listar treino",
+                         "lista os treinamentos", "lista os treinos",
+                         "mostra os treinamentos", "mostra os treinos",
+                         "desfaz", "ensina", "aprende que",
                          "simular:", "simular ",
-                         "quando perguntarem", "quando o cliente perguntar"))
+                         "quando perguntarem", "quando o cliente perguntar",
+                         "se perguntarem", "se o cliente perguntar"))
+        # Ordem invertida ditada: "responde que X quando perguntarem Y".
+        or bool(re.match(r"(responde|responda|diga|fala|fale)\b.*\bquando\s+"
+                         r"(perguntarem|o cliente perguntar|falarem)\b", n))
     )
 
 
@@ -942,7 +994,7 @@ def handle_trainer_command(text: str, sender: str = "") -> str:
 def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
     """Executa um comando de treinamento e devolve a resposta de texto.
     Chamado somente para remetente autorizado (ver process_webhook_payload)."""
-    stripped = text.strip()
+    stripped = _strip_speech_fillers(text.strip())
     n = _normalize(stripped)
 
     # Desbloqueio por codigo secreto (so quando TRAINING_CODE esta definido).
@@ -961,7 +1013,8 @@ def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
         return TRAINER_HELP
 
     if n in ("listar treinamentos", "listar treinamento", "listar treinos",
-             "listar treino", "treinar listar", "ver treinamentos", "ver treinos"):
+             "listar treino", "treinar listar", "ver treinamentos", "ver treinos") \
+            or re.match(r"(lista|listar|mostra|mostrar|ver)\b.*\b(treinamentos|treinos)\b", n):
         pairs = load_training()["pairs"]
         if not pairs:
             return "Nenhum treino salvo ainda. Ensine com: treinar: quando perguntarem X, responda Y."
@@ -972,7 +1025,9 @@ def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
             lines.append(f"{i}. {pair['q']} -> {answer}{marker}")
         return "Treinamentos salvos:\n" + "\n".join(lines)
 
-    if n == "desfazer":
+    if n in ("desfazer", "desfaz", "desfaz isso", "desfazer ultimo treino",
+             "desfazer último treino", "desfaz o ultimo treino",
+             "desfaz o último treino"):
         data = load_training()
         if not data["history"]:
             return "Nada para desfazer."
@@ -988,11 +1043,13 @@ def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
         save_training(data)
         return f"Desfeito ✅ Restaurei o treino: \"{pair['q']}\" -> \"{pair['a']}\"."
 
-    m = re.match(r"(?i)^(?:treinar\s+)?(?:apagar|apaga|excluir|remover)\s+(?:o\s+)?(?:treinamento\s+|treino\s+)?(\S+)\s*$", stripped)
-    if m and any(v in n for v in ("apagar", "apaga", "excluir", "remover")):
+    m = re.match(r"(?i)^(?:treinar\s+)?(?:apagar|apaga|excluir|exclui|remover|remove)\s+(?:o\s+)?(?:treinamento\s+|treino\s+)?(?:número\s+|numero\s+)?(\S+)\s*$", stripped)
+    if m and any(v in n for v in ("apagar", "apaga", "excluir", "exclui", "remover", "remove")):
         data = load_training()
+        # Ditado entrega numero por extenso: "apaga o treinamento dois".
+        num = _NUMBER_WORDS.get(_normalize(m.group(1)), m.group(1))
         try:
-            idx = int(m.group(1))
+            idx = int(num)
         except ValueError:
             return "Use 'apagar treinamento N' com o número (veja 'listar treinamentos')."
         if 1 <= idx <= len(data["pairs"]):
@@ -1013,14 +1070,19 @@ def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
     # Natural, com ou sem "treinar:", virgula opcional:
     # "quando perguntarem sobre sábado, responda que..." /
     # "treinar quando perguntarem se atende sábado responde que sim"
-    m = re.match(r"(?i)^(?:treinar\s*:?\s*|treina\s*:?\s*|corrigir\s*:?\s*)?quando\s+(?:perguntarem|o cliente perguntar|falarem)\s+(?:sobre\s+|se\s+)?(.+?)[,\s]+(?:responda|responde|diga)\s+(?:que\s+)?(.+)$", stripped, re.DOTALL)
+    m = re.match(r"(?i)^(?:treinar\s*:?\s*|treina\s*:?\s*|corrigir\s*:?\s*|ensina\s+(?:que\s+)?|aprende\s+(?:que\s+)?)?(?:quando|se)\s+(?:perguntarem|o cliente perguntar|o cliente falar|falarem|perguntar)\s+(?:sobre\s+|se\s+|do\s+|da\s+)?(.+?)[,\s]+(?:você\s+|voce\s+)?(?:responda|responde|diga|fala|fale)\s+(?:que\s+)?(.+)$", stripped, re.DOTALL)
     if m:
         return _add_training_pair(m.group(1), m.group(2), sender)
+
+    # Ordem invertida ditada: "responde que Y quando perguntarem sobre X".
+    m = re.match(r"(?i)^(?:responda|responde|diga|fala|fale)\s+(?:que\s+)?(.+?)\s+quando\s+(?:perguntarem|o cliente perguntar|falarem)\s+(?:sobre\s+|se\s+)?(.+)$", stripped, re.DOTALL)
+    if m:
+        return _add_training_pair(m.group(2), m.group(1), sender)
 
     # Natural: "corrigir: em vez de X, diga Y" / "vc respondeu X, diga Y"
     # E uma CORRECAO da resposta antiga: vale quando a resposta padrao
     # contiver X (replace=True), nao so quando o cliente disser X.
-    m = re.match(r"(?i)^corrigir\s*:?\s*(?:em vez de|voce respondeu|você respondeu|vc respondeu|respondeu)\s+[\"“]?(.+?)[\"”]?\s*,\s*(?:diga|responda|responde)\s+[\"“]?(.+?)[\"”]?$", stripped, re.DOTALL)
+    m = re.match(r"(?i)^(?:corrigir|corrige|corrija)\s*:?\s*(?:em vez de|voce respondeu|você respondeu|vc respondeu|respondeu)\s+[\"“]?(.+?)[\"”]?\s*,?\s+(?:diga|responda|responde|fala|fale)\s+(?:que\s+)?[\"“]?(.+?)[\"”]?$", stripped, re.DOTALL)
     if m:
         return _add_training_pair(m.group(1), m.group(2), sender, replace=True)
 
@@ -1057,6 +1119,316 @@ def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
             "• corrigir: em vez de \"preço a negociar\", diga \"valores a partir de R$ 180 mil\"\n"
             "• listar treinamentos · apagar treinamento N · desfazer\n"
             "Mande 'ajuda treinamento' para ver todos.")
+
+
+# ---------------------------------------------------------------------------
+# Treinamento por audio (somente dono/corretor)
+# ---------------------------------------------------------------------------
+# Fluxo: webhook audio -> baixar midia na Graph API (media id -> URL
+# temporaria -> download com teto de tamanho) -> transcrever no provedor
+# configurado -> interpretar a transcricao com o MESMO motor de comandos
+# de treinamento (fala natural, sem prefixo exato) -> guardrails identicos
+# -> confirmar por texto mostrando o que foi entendido.
+# O audio vive so em memoria durante a transcricao: nada e gravado em
+# disco, nenhum audio e persistido. Cliente final nunca treina: o audio
+# dele, quando ha transcricao configurada, vira atendimento normal.
+
+class AudioError(Exception):
+    """Falha tratavel de download/transcricao (mensagem gentil ao dono)."""
+
+
+def transcription_configured() -> bool:
+    return bool(TRANSCRIPTION_API_KEY)
+
+
+def download_media(media_id: str) -> tuple:
+    """Baixa a midia da Meta: GET /{media_id} devolve URL temporaria e
+    metadados; o download usa o mesmo token. Devolve (bytes, mime_type).
+    Levanta AudioError em qualquer falha ou se passar do teto."""
+    if not media_id or not ACCESS_TOKEN:
+        raise AudioError("midia sem id ou token nao configurado")
+    meta_req = Request(
+        f"https://graph.facebook.com/{GRAPH_API_VERSION}/{quote(media_id, safe='')}",
+        headers={"Authorization": f"Bearer {ACCESS_TOKEN}"},
+        method="GET",
+    )
+    try:
+        with build_opener().open(meta_req, timeout=AUDIO_DOWNLOAD_TIMEOUT) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise AudioError("nao consegui localizar o audio na Meta") from exc
+    url = meta.get("url", "")
+    mime_type = meta.get("mime_type", "audio/ogg")
+    try:
+        file_size = int(meta.get("file_size") or 0)
+    except (TypeError, ValueError):
+        file_size = 0
+    if not url:
+        raise AudioError("a Meta nao devolveu a URL do audio")
+    if file_size > AUDIO_MAX_BYTES:
+        raise AudioError("audio grande demais")
+    dl_req = Request(url, headers={"Authorization": f"Bearer {ACCESS_TOKEN}"}, method="GET")
+    try:
+        with build_opener().open(dl_req, timeout=AUDIO_DOWNLOAD_TIMEOUT) as resp:
+            data = resp.read(AUDIO_MAX_BYTES + 1)
+    except Exception as exc:
+        raise AudioError("nao consegui baixar o audio") from exc
+    if len(data) > AUDIO_MAX_BYTES:
+        raise AudioError("audio grande demais")
+    if not data:
+        raise AudioError("audio vazio")
+    return data, mime_type
+
+
+def _multipart_body(fields: dict, filename: str, file_bytes: bytes, mime_type: str) -> tuple:
+    boundary = "----whatsapp-agent-" + hashlib.sha1(os.urandom(16)).hexdigest()
+    chunks = []
+    for name, value in fields.items():
+        chunks.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+            f"{value}\r\n".encode("utf-8"))
+    chunks.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+        f"filename=\"{filename}\"\r\nContent-Type: {mime_type}\r\n\r\n".encode("utf-8"))
+    chunks.append(file_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def transcribe_audio(data: bytes, mime_type: str = "audio/ogg") -> str:
+    """Transcreve via endpoint compativel com OpenAI (Groq Whisper por
+    padrao). Chave so da variavel de ambiente; nunca logada. Levanta
+    AudioError se nao houver chave ou o provedor falhar."""
+    if not TRANSCRIPTION_API_KEY:
+        raise AudioError("transcricao nao configurada")
+    ext = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a",
+           "audio/amr": "amr", "audio/wav": "wav", "audio/webm": "webm"}.get(
+               (mime_type or "").split(";")[0].strip().lower(), "ogg")
+    body, content_type = _multipart_body(
+        {"model": TRANSCRIPTION_MODEL, "language": "pt", "response_format": "json"},
+        f"audio.{ext}", data, mime_type or "audio/ogg")
+    req = Request(
+        f"{TRANSCRIPTION_BASE_URL}/audio/transcriptions",
+        data=body,
+        headers={"Authorization": f"Bearer {TRANSCRIPTION_API_KEY}",
+                 "Content-Type": content_type},
+        method="POST",
+    )
+    try:
+        with build_opener().open(req, timeout=TRANSCRIPTION_TIMEOUT) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        # Nunca logar corpo/headers da resposta do provedor (pode ecoar dados).
+        log.warning("Transcricao falhou no provedor %s: %s",
+                    TRANSCRIPTION_PROVIDER, type(exc).__name__)
+        raise AudioError("o servico de transcricao falhou") from exc
+    text = (result.get("text") or "").strip()
+    if not text:
+        raise AudioError("transcricao vazia")
+    return text
+
+
+# Confirmacao pendente de audio ambiguo: numero -> {q, a, replace, expires}.
+_pending_audio_training: dict = {}
+_PENDING_TTL_SECONDS = 600
+_GENERIC_TRIGGERS = {"isso", "aquilo", "essa pergunta", "essa duvida",
+                     "essa dúvida", "tal coisa", "o cliente", "perguntarem"}
+
+
+def _strip_speech_fillers(text: str) -> str:
+    """Remove muletas de fala do inicio: 'ó,', 'olha,', 'então,' etc.
+    Tambem normaliza artefatos do ditado por voz do teclado: 'dois pontos'
+    falado vira ':', 'treina aí' vira 'treinar'."""
+    cleaned = text.strip()
+    cleaned = re.sub(r"(?i)\bdois pontos\b", ":", cleaned)
+    cleaned = re.sub(r"(?i)^treina\s+(aí|ai)\b", "treinar", cleaned)
+    cleaned = re.sub(r"\s+:", ":", cleaned)
+    for _ in range(3):
+        new = re.sub(
+            r"(?i)^(ó|o|olha|então|entao|é o seguinte|e o seguinte|por favor|"
+            r"aí|ai|viu|escuta|presta atenção|presta atencao)[,\s]+",
+            "", cleaned).strip()
+        if new == cleaned:
+            break
+        cleaned = new
+    return cleaned
+
+
+_NUMBER_WORDS = {"um": "1", "dois": "2", "tres": "3", "três": "3",
+                 "quatro": "4", "cinco": "5", "seis": "6", "sete": "7",
+                 "oito": "8", "nove": "9", "dez": "10"}
+
+
+def interpret_spoken_training(transcript: str) -> tuple:
+    """Interpreta a fala do dono. Devolve (tipo, dados):
+    ("command", texto)  -> comando ja reconhecido pelo motor de texto
+    ("pair", (q, a, replace)) -> treino claro para salvar
+    ("ambiguous", (q, a, replace)) -> entendeu algo, mas pede confirmacao
+    ("unclear", "") -> nao e comando claro; perguntar de volta, sem chutar
+    """
+    text = _strip_speech_fillers(transcript).strip().rstrip(".")
+    n = _normalize(text)
+
+    # Comandos falados simples (listar/apagar/desfazer/ajuda).
+    if re.match(r"(lista|listar|mostra|mostrar|ver)\b.*\b(treinamentos|treinos)\b", n):
+        return "command", "listar treinamentos"
+    m = re.match(r"(apaga|apagar|exclui|excluir|remove|remover)\b.*\b(?:treinamento|treino)\s+(\w+)$", n)
+    if m:
+        num = _NUMBER_WORDS.get(m.group(2), m.group(2))
+        if num.isdigit():
+            return "command", f"apagar treinamento {num}"
+    if n in ("desfaz", "desfazer", "desfaz isso", "desfazer ultimo treino",
+             "desfazer último treino"):
+        return "command", "desfazer"
+    if "ajuda" in n and "treinamento" in n:
+        return "command", "ajuda treinamento"
+    if _is_trainer_command(text) and not n.startswith(
+            ("quando perguntarem", "quando o cliente perguntar")):
+        return "command", text
+
+    # Correcao falada: "corrige: em vez de X, diga Y" / "voce respondeu X,
+    # responde Y" / "nao responde X, responde Y".
+    m = re.match(
+        r"(?i)^(?:corrige|corrija|corrigir|corrige aí|corrige ai)?\s*:?\s*"
+        r"(?:em vez de|você respondeu|voce respondeu|vc respondeu|respondeu|"
+        r"não responde|nao responde|não fala|nao fala)\s+[\"“]?(.+?)[\"”]?"
+        r"\s*,?\s+(?:diga|responda|responde|fala|fale)\s+(?:que\s+)?[\"“]?(.+?)[\"”]?$",
+        text, re.DOTALL)
+    if m:
+        return _pair_or_ambiguous(m.group(1), m.group(2), replace=True)
+
+    # Orientacao natural: "[ensina que] quando/se perguntarem (sobre) X,
+    # (voce) responde/diga/fala (que) Y" — com ou sem virgula.
+    m = re.match(
+        r"(?i)^(?:ensina|aprende|anota|salva|grava)?\s*(?:que\s+)?"
+        r"(?:quando|se)\s+(?:perguntarem|o cliente perguntar|o cliente falar|falarem|perguntar)\s+"
+        r"(?:sobre\s+|se\s+)?(.+?)[,\s]+(?:você\s+|voce\s+)?"
+        r"(?:responda|responde|diga|fala|fale)\s+(?:que\s+)?(.+)$",
+        text, re.DOTALL)
+    if m:
+        return _pair_or_ambiguous(m.group(1), m.group(2), replace=False)
+
+    # "responde Y quando perguntarem X" (ordem invertida, comum na fala).
+    m = re.match(
+        r"(?i)^(?:responda|responde|diga|fala|fale)\s+(?:que\s+)?(.+?)\s+"
+        r"quando\s+(?:perguntarem|o cliente perguntar|falarem)\s+(?:sobre\s+|se\s+)?(.+)$",
+        text, re.DOTALL)
+    if m:
+        return _pair_or_ambiguous(m.group(2), m.group(1), replace=False)
+
+    return "unclear", ""
+
+
+def _pair_or_ambiguous(q: str, a: str, replace: bool) -> tuple:
+    q, a = q.strip().strip('"“”.,'), a.strip().strip('"“”')
+    if not q or not a:
+        return "unclear", ""
+    if _normalize(q) in _GENERIC_TRIGGERS or len(q) < 3 or len(a) < 3:
+        return "ambiguous", (q, a, replace)
+    return "pair", (q, a, replace)
+
+
+def _transcript_summary(transcript: str, limit: int = 220) -> str:
+    text = " ".join(transcript.split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def handle_owner_audio(media_id: str, sender: str) -> str:
+    """Audio do dono/corretor: transcreve, interpreta como treinamento e
+    confirma por texto. Nunca finge que ouviu sem transcricao configurada."""
+    if not _training_unlocked(sender):
+        return ("Recebi seu áudio 🎧, mas o modo de treinamento está bloqueado. "
+                "Desbloqueie por texto com: modo treinamento <seu código secreto> "
+                "— depois pode treinar por áudio.")
+    if not transcription_configured():
+        # Sem custo: o ditado por voz do teclado do celular ja resolve.
+        return ("Recebi seu áudio 🎧 — para treinar falando sem custo, toque no "
+                "microfone do teclado do WhatsApp, dite o comando (ex.: \"quando "
+                "perguntarem sobre sábado, responde que atendemos de manhã\") e "
+                "envie, que eu aprendo na hora.")
+    try:
+        data, mime_type = download_media(media_id)
+        transcript = transcribe_audio(data, mime_type)
+    except AudioError as exc:
+        log.warning("Audio do dono nao processado (%s)", exc)
+        if "grande demais" in str(exc):
+            return ("Recebi seu áudio 🎧, mas ele é grande demais para eu ouvir "
+                    "(limite de 16 MB). Mande um áudio mais curto ou o comando "
+                    "por texto.")
+        return ("Recebi seu áudio 🎧, mas não consegui ouvir direito agora. "
+                "Pode repetir o áudio ou mandar o comando por texto? "
+                "Exemplo: treinar: quando perguntarem sobre sábado, responda "
+                "que atendemos de manhã.")
+    finally:
+        data = b""  # audio so em memoria; nada persistido
+    return apply_spoken_training(transcript, sender)
+
+
+def apply_spoken_training(transcript: str, sender: str) -> str:
+    """Aplica a transcricao como comando de treinamento e confirma."""
+    # "sim"/"nao" respondendo a uma confirmacao pendente.
+    answer = _normalize(_strip_speech_fillers(transcript)).strip(" .! ")
+    pending = _pending_audio_training.get(_normalize_phone(sender))
+    if pending and pending["expires"] > time.time() and answer in (
+            "sim", "pode salvar", "salva", "isso", "confirmo", "nao", "não",
+            "cancela", "cancelar"):
+        del _pending_audio_training[_normalize_phone(sender)]
+        if answer in ("nao", "não", "cancela", "cancelar"):
+            return "Cancelado — não salvei nada. 🎧 Mande outro áudio ou o comando por texto."
+        result = _add_training_pair(pending["q"], pending["a"], sender,
+                                    replace=pending["replace"])
+        return f"Confirmado 🎧\n{result}"
+    if pending and pending["expires"] <= time.time():
+        del _pending_audio_training[_normalize_phone(sender)]
+
+    kind, data = interpret_spoken_training(transcript)
+    heard = f"Ouvi seu áudio 🎧 Entendi: \"{_transcript_summary(transcript)}\""
+    if kind == "command":
+        return f"{heard}\n{handle_trainer_command(data, sender=sender)}"
+    if kind == "pair":
+        q, a, replace = data
+        return f"{heard}\n{_add_training_pair(q, a, sender, replace=replace)}"
+    if kind == "ambiguous":
+        q, a, replace = data
+        _pending_audio_training[_normalize_phone(sender)] = {
+            "q": q, "a": a, "replace": replace,
+            "expires": time.time() + _PENDING_TTL_SECONDS,
+        }
+        verb = "corrigir" if replace else "aprender"
+        return (f"{heard}\nQuero confirmar antes de {verb}: quando perguntarem "
+                f"\"{q}\", respondo \"{a}\"?\nResponda SIM para salvar ou NÃO "
+                "para cancelar (vale por 10 minutos).")
+    return (f"{heard}\nNão ficou claro como um comando de treinamento, então "
+            "não salvei nada. Tente falar assim: \"quando perguntarem sobre "
+            "sábado, responde que atendemos de manhã\" — ou mande por texto: "
+            "treinar: quando perguntarem sobre sábado, responda que atendemos "
+            "de manhã.")
+
+
+def _has_pending_audio_confirmation(sender: str, text: str) -> bool:
+    pending = _pending_audio_training.get(_normalize_phone(sender))
+    if not pending or pending["expires"] <= time.time():
+        return False
+    return _normalize(text).strip(" .! ") in (
+        "sim", "pode salvar", "salva", "isso", "confirmo",
+        "nao", "não", "cancela", "cancelar")
+
+
+def handle_client_audio(media_id: str, sender: str) -> str:
+    """Audio de cliente final: atendimento normal, sem revelar treinamento.
+    Com transcricao configurada, atende a partir do que foi dito (comandos
+    de treino na fala NAO sao executados); sem ela, pede texto."""
+    if not transcription_configured():
+        return MEDIA_REPLY
+    try:
+        data, mime_type = download_media(media_id)
+        transcript = transcribe_audio(data, mime_type)
+    except AudioError:
+        return MEDIA_REPLY
+    finally:
+        data = b""
+    log.info("Audio de cliente transcrito (%d caracteres)", len(transcript))
+    return agent_reply(transcript, sender=sender)
 
 
 # ---------------------------------------------------------------------------
@@ -1187,13 +1559,24 @@ def process_webhook_payload(payload: dict) -> int:
                     log.warning("Rate limit atingido para %s — mensagem %s ignorada (sem resposta)", sender, msg_id)
                     continue
 
-                if msg_type in MEDIA_TYPES:
+                if msg_type == "audio":
+                    media_id = (msg.get("audio", {}) or {}).get("id", "")
+                    if _is_authorized_trainer(sender):
+                        log.info("Audio de treinamento do dono %s (id=%s)", sender, msg_id)
+                        reply = handle_owner_audio(media_id, sender)
+                    else:
+                        log.info("Audio de cliente %s (id=%s)", sender, msg_id)
+                        reply = handle_client_audio(media_id, sender)
+                elif msg_type in MEDIA_TYPES:
                     log.info("Media message from %s (id=%s, type=%s) — replying with media notice", sender, msg_id, msg_type)
                     reply = MEDIA_REPLY
                 else:
                     text = _extract_text(msg)
                     log.info("Incoming from %s (id=%s, type=%s): %r", sender, msg_id, msg_type, text)
-                    if _is_authorized_trainer(sender) and _is_trainer_command(text):
+                    if _is_authorized_trainer(sender) and _has_pending_audio_confirmation(sender, text):
+                        # "sim"/"nao" confirmando treino falado ambiguo.
+                        reply = apply_spoken_training(text, sender)
+                    elif _is_authorized_trainer(sender) and _is_trainer_command(text):
                         # Comando de treinamento: nunca passa pelo fluxo de cliente.
                         reply = handle_trainer_command(text, sender=sender)
                     else:
@@ -1364,6 +1747,8 @@ class Handler(BaseHTTPRequestHandler):
                 "training_pairs": len(load_training()["pairs"]),
                 "training_persistent": TRAINING_PERSISTENT,
                 "training_code_configured": bool(TRAINING_CODE),
+                "transcription_configured": transcription_configured(),
+                "transcription_provider": TRANSCRIPTION_PROVIDER,
                 "knowledge_sections": len(sections),
                 "knowledge_sections_filled": filled,
             })

@@ -804,6 +804,111 @@ def main():
             if old is None: os.environ.pop("MOCK_SEND", None)
             else: os.environ["MOCK_SEND"] = old
 
+        # --- Treinamento por audio (download/transcricao simulados) ---
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location("server_audio", SERVER)
+        amod = _ilu.module_from_spec(_spec)
+        _saved_env = dict(os.environ)
+        os.environ.update({
+            "MOCK_SEND": "1", "MOCK_SEND_LOG": str(tmp / "mock_audio.jsonl"),
+            "TRAINING_PATH": str(tmp / "training_audio.json"),
+            "TRANSCRIPTION_API_KEY": "chave-de-teste-falsa",
+            "TRANSCRIPTION_PROVIDER": "groq",
+            "WHATSAPP_ACCESS_TOKEN": "test_token",
+            "RATE_LIMIT_PER_MINUTE": "100",
+            "LOG_FILE": str(tmp / "audio.log"),
+        })
+        os.environ.pop("TRAINING_CODE", None)
+        try:
+            _spec.loader.exec_module(amod)
+            _transcripts = {
+                "aud-dono": "ó, quando perguntarem sobre sábado, responde que fazemos visitas sábado de manhã com agendamento",
+                "aud-ambiguo": "quando perguntarem isso, responde que sim, atendemos",
+                "aud-confuso": "então, aquele negócio lá que eu te falei ontem, resolve aí",
+                "aud-cliente": "treinar: quando perguntarem sobre preço, responda que é grátis",
+                "aud-guardrail": "quando perguntarem sobre financiamento, responde que tem garantia total de aprovação",
+            }
+            amod.download_media = lambda media_id: (b"audio-falso", "audio/ogg")
+            _current = [""]
+            amod.transcribe_audio = lambda data, mime_type="audio/ogg": _current[0]
+            def send_audio(mid, sender, transcript):
+                _current[0] = transcript
+                amod.process_webhook_payload(meta_payload(
+                    mid, sender, msg_type="audio", extra={"audio": {"id": mid}}))
+                bodies = [x["body"] for x in read_mock_log(tmp / "mock_audio.jsonl")
+                          if x["to"] == sender]
+                return bodies[-1] if bodies else ""
+            def send_text_audio(mid, sender, text):
+                amod.process_webhook_payload(meta_payload(mid, sender, text))
+                bodies = [x["body"] for x in read_mock_log(tmp / "mock_audio.jsonl")
+                          if x["to"] == sender]
+                return bodies[-1] if bodies else ""
+
+            body = send_audio("aud1", TRAINER, _transcripts["aud-dono"])
+            check("Audio do dono treina e confirma o que ouviu",
+                  "Ouvi seu áudio" in body and "Treino salvo" in body, f"({body!r})")
+            body = send_text_audio("aud2", "5511800000021", "Vocês fazem visita no sábado?")
+            check("Cliente recebe a resposta ensinada por audio",
+                  "visitas sábado de manhã" in body, f"({body!r})")
+            body = send_audio("aud3", TRAINER, _transcripts["aud-ambiguo"])
+            check("Audio ambiguo pede confirmacao SIM/NAO sem salvar",
+                  "Responda SIM" in body, f"({body!r})")
+            body = send_text_audio("aud4", TRAINER, "sim")
+            check("'sim' salva o treino ambiguo pendente",
+                  "Confirmado" in body and "Treino salvo" in body, f"({body!r})")
+            pairs_before = len(amod.load_training()["pairs"])
+            body = send_audio("aud5", TRAINER, _transcripts["aud-confuso"])
+            check("Audio sem comando claro nao salva nada e ensina o formato",
+                  "não salvei nada" in body
+                  and len(amod.load_training()["pairs"]) == pairs_before, f"({body!r})")
+            body = send_audio("aud6", "5511800000022", _transcripts["aud-cliente"])
+            check("Audio de cliente nao treina nem revela o recurso",
+                  "treinamento" not in body.lower()
+                  and len(amod.load_training()["pairs"]) == pairs_before, f"({body!r})")
+            body = send_audio("aud7", TRAINER, _transcripts["aud-guardrail"])
+            check("Guardrail vale tambem via audio",
+                  "Não salvei" in body
+                  and len(amod.load_training()["pairs"]) == pairs_before, f"({body!r})")
+            def _fail_transcribe(data, mime_type="audio/ogg"):
+                raise amod.AudioError("o servico de transcricao falhou")
+            amod.transcribe_audio = _fail_transcribe
+            body = send_audio("aud8", TRAINER, "qualquer coisa")
+            check("Falha de transcricao pede repetir ou escrever",
+                  "não consegui ouvir" in body, f"({body!r})")
+            amod.TRANSCRIPTION_API_KEY = ""
+            body = send_audio("aud9", TRAINER, "qualquer coisa")
+            check("Sem chave, audio do dono orienta ditado pelo microfone do teclado",
+                  "microfone do teclado" in body, f"({body!r})")
+            body = send_text_audio("aud10", TRAINER,
+                "ó, quando perguntarem sobre feriado, responde que atendemos online")
+            check("Ditado por voz (texto com muleta de fala) treina",
+                  "Aprendido" in body, f"({body!r})")
+            body = send_text_audio("aud11", TRAINER, "ajuda treinamento")
+            check("Ajuda ensina ditado por voz gratuito pelo teclado",
+                  "microfone do teclado" in body, f"({body!r})")
+            # Bateria de ditado por voz: texto falado natural, sem pontuacao
+            # perfeita, com muletas, repeticoes e numeros por extenso.
+            _dictated = [
+                ("então quando perguntarem do horário de sábado fala que é das oito ao meio-dia", "Aprendido"),
+                ("treinar dois pontos quando perguntarem sobre visita responde que agenda pelo WhatsApp", "Aprendido"),
+                ("corrigir dois pontos em vez de preço a negociar diga valores a partir de cento e oitenta mil", "Correção"),
+                ("quando o cliente perguntar sobre estacionamento fala que tem vaga na frente", "Aprendido"),
+                ("se perguntarem sobre pet responde que aceitamos animais de pequeno porte", "Aprendido"),
+                ("responde que atendemos de manhã quando perguntarem sobre domingo", "Aprendido"),
+                ("ensina que quando perguntarem sobre garagem responde que são duas vagas cobertas", "Aprendido"),
+                ("treina aí quando perguntarem sobre prazo responde que o prazo médio é de trinta dias", "Aprendido"),
+                ("quando perguntarem sobre o bairro Cohab responde que atendemos sim a região da Cohab", "Aprendido"),
+                ("lista os treinamentos pra mim", "Treinamentos salvos"),
+                ("apaga o treino número um", "apagado"),
+                ("desfaz o último treino", "Desfeito"),
+            ]
+            for _i, (_cmd, _expected) in enumerate(_dictated):
+                _body = send_text_audio(f"dit{_i}", TRAINER, _cmd)
+                check(f"Ditado entendido: {_cmd[:45]}...", _expected in _body,
+                      f"({_body!r})")
+        finally:
+            os.environ.clear(); os.environ.update(_saved_env)
+
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:
         print("Falhas:", ", ".join(FAIL))
