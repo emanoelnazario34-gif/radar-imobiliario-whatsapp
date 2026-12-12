@@ -25,6 +25,14 @@ Variaveis de ambiente (ver .env.example):
                                    Somente mensagens desse numero usam os comandos de treino.
     TRAINER_TOKEN                  Senha da pagina de treino /treino?token=<TRAINER_TOKEN>.
                                    Sem ele, a pagina devolve 403.
+    TRAINING_CODE                  Codigo secreto opcional do modo de treinamento
+                                   no WhatsApp. Se definido, o dono/corretor precisa
+                                   enviar "modo treinamento <codigo>" para desbloquear
+                                   os comandos por 30 minutos. Nunca registrar o valor.
+    RAILWAY_VOLUME_MOUNT_PATH      Se houver volume Railway montado, training.json
+                                   fica nele por padrao (persistente entre deploys).
+                                   Sem volume, TRAINING_PATH deve apontar para disco
+                                   persistente — o disco padrao da Railway e efemero.
     LOG_FILE                       Arquivo de log (padrao: whatsapp-agent.log ao lado deste arquivo)
     LOG_LEVEL                      INFO, DEBUG, WARNING... (padrao: INFO)
     RATE_LIMIT_PER_MINUTE          Max. de mensagens respondidas por remetente/minuto (padrao: 20)
@@ -53,6 +61,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timezone
 import unicodedata
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -92,10 +101,17 @@ MOCK_SEND = os.environ.get("MOCK_SEND", "") == "1"
 MOCK_SEND_LOG = Path(os.environ.get("MOCK_SEND_LOG", str(BASE_DIR / "mock_sent.jsonl")))
 PORT = int(os.environ.get("PORT", "8000"))
 KNOWLEDGE_PATH = Path(os.environ.get("KNOWLEDGE_PATH", str(BASE_DIR / "knowledge.md")))
-TRAINING_PATH = Path(os.environ.get("TRAINING_PATH", str(BASE_DIR / "training.json")))
+_volume_path = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+TRAINING_PATH = Path(os.environ.get(
+    "TRAINING_PATH",
+    str(Path(_volume_path) / "training.json") if _volume_path else str(BASE_DIR / "training.json"),
+))
+# Persistente de verdade so com volume/disco apontado explicitamente.
+TRAINING_PERSISTENT = bool(_volume_path) or bool(os.environ.get("TRAINING_PATH"))
 TRAINER_PHONE = os.environ.get("TRAINER_PHONE", "5594996642519")
 BROKER_PHONE = os.environ.get("BROKER_PHONE", "")
 TRAINER_TOKEN = os.environ.get("TRAINER_TOKEN", "")
+TRAINING_CODE = os.environ.get("TRAINING_CODE", "")
 LOG_FILE = Path(os.environ.get("LOG_FILE", str(BASE_DIR / "whatsapp-agent.log")))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 try:
@@ -271,41 +287,59 @@ def _parse_faq(sections: dict) -> list:
 _training_cache = {"mtime": None, "data": None}
 
 
+def _empty_training() -> dict:
+    return {"pairs": [], "notes": [], "history": [], "version": 2}
+
+
+def _clean_pair(p: dict) -> dict:
+    return {
+        "q": str(p.get("q", "")), "a": str(p.get("a", "")),
+        "id": str(p.get("id", "")), "created_at": str(p.get("created_at", "")),
+        "author": str(p.get("author", "")), "version": int(p.get("version", 1) or 1),
+    }
+
+
 def load_training(path: Path = TRAINING_PATH) -> dict:
-    """Le training.json e devolve {"pairs": [...], "notes": [...]}.
-    Rele o arquivo quando ele muda no disco (mesmo cache por mtime de
-    load_knowledge). Arquivo ausente ou invalido = treino vazio."""
+    """Le training.json: {"pairs": [...], "notes": [...], "history": [...]}.
+    Cada par tem id/data/autor/versao; history guarda versoes substituidas
+    e apagadas (reversivel com "desfazer"). Arquivo ausente/invalido = vazio.
+    Formatos antigos (lista, ou pairs sem metadados) continuam legiveis."""
     try:
         mtime = path.stat().st_mtime
     except OSError:
-        return {"pairs": [], "notes": []}
+        return _empty_training()
     if _training_cache["mtime"] == mtime and _training_cache["data"] is not None:
         return _training_cache["data"]
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         log.warning("training.json invalido em %s — ignorando", path)
-        return {"pairs": [], "notes": []}
+        return _empty_training()
     if isinstance(raw, list):
-        data = {"pairs": [{"q": str(p.get("q", "")), "a": str(p.get("a", ""))}
-                          for p in raw if isinstance(p, dict)],
-                "notes": []}
+        data = _empty_training()
+        data["pairs"] = [_clean_pair(p) for p in raw if isinstance(p, dict)]
     elif isinstance(raw, dict):
-        pairs = raw.get("pairs") or []
-        notes = raw.get("notes") or []
-        data = {"pairs": [{"q": str(p.get("q", "")), "a": str(p.get("a", ""))}
-                          for p in pairs if isinstance(p, dict)],
-                "notes": [str(n) for n in notes if isinstance(n, str)]}
+        data = _empty_training()
+        data["pairs"] = [_clean_pair(p) for p in (raw.get("pairs") or []) if isinstance(p, dict)]
+        data["notes"] = [str(n) for n in (raw.get("notes") or []) if isinstance(n, str)]
+        data["history"] = [h for h in (raw.get("history") or []) if isinstance(h, dict)][-100:]
     else:
-        data = {"pairs": [], "notes": []}
+        data = _empty_training()
     _training_cache["mtime"] = mtime
     _training_cache["data"] = data
     return data
 
 
 def save_training(data: dict, path: Path = TRAINING_PATH) -> None:
-    """Grava training.json (escrita atomica via arquivo temporario)."""
+    """Grava training.json de forma atomica, com backup .bak da versao
+    anterior. Sobrevive a restart; entre deploys, so com TRAINING_PATH em
+    disco persistente/volume (ver TRAINING_PERSISTENT e /health)."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        try:
+            path.with_suffix(".json.bak").write_bytes(path.read_bytes())
+        except OSError:
+            pass
     tmp_path = path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp_path.replace(path)
@@ -570,10 +604,19 @@ def agent_reply(incoming_text: str, sender: str = "") -> str:
         return HANDOFF_REPLY
 
     # Treinos do dono (training.json) valem mais que knowledge.md.
+    # Melhor casamento vence; em empate, o treino mais recente.
     training = load_training()
+    best_pair, best_score = None, 1
     for pair in training["pairs"]:
-        if pair["q"] and _matching_words(incoming_text, pair["q"]) >= 2:
-            return pair["a"]
+        if not pair["q"]:
+            continue
+        score = _matching_words(incoming_text, pair["q"])
+        if _normalize(pair["q"]).strip(" ?!.") in _normalize(incoming_text):
+            score += 10
+        if score >= 2 and score >= best_score:
+            best_pair, best_score = pair, score
+    if best_pair is not None:
+        return best_pair["a"]
 
     sections = load_knowledge()
     normalized = _normalize(incoming_text)
@@ -622,113 +665,214 @@ def agent_reply(incoming_text: str, sender: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# Comandos do treinador (somente do TRAINER_PHONE, via WhatsApp)
+# Modo de treinamento (somente dono/corretor, via WhatsApp)
 # ---------------------------------------------------------------------------
-# Mensagens de qualquer outro remetente que comecem com "treinar" ou
-# "aprender" caem no fluxo normal de cliente — os comandos nunca sao
-# revelados a clientes.
+# Quem treina: TRAINER_PHONE e/ou BROKER_PHONE. Se TRAINING_CODE estiver
+# definido, antes e preciso enviar "modo treinamento <codigo>" (desbloqueio
+# de 30 min por numero). Mensagem de qualquer outro remetente cai no fluxo
+# normal de cliente — o recurso nunca e revelado a clientes.
 
 TRAINER_HELP = (
-    "Modo treino do Radar Imobiliário. Comandos:\n"
-    "• treinar: pergunta | resposta — salva uma resposta para a pergunta\n"
-    "• treinar listar — lista os treinos salvos\n"
-    "• treinar apagar N — apaga o treino número N\n"
-    "• treinar simular: mensagem — mostra como o agente responderia a um cliente\n"
-    "• aprender: texto — salva uma dica que o agente usa quando não souber responder\n"
-    "• treinar — mostra esta ajuda"
+    "Modo de treinamento do Radar Imobiliário 🎓\n"
+    "Ensine o agente respondendo aqui, do seu número:\n"
+    "• treinar: quando perguntarem sobre sábado, responda que atendemos de manhã\n"
+    "• corrigir: em vez de \"preço a negociar\", diga \"valores a partir de R$ 180 mil\"\n"
+    "• treinar: pergunta | resposta (formato direto)\n"
+    "• listar treinamentos — mostra o que já foi ensinado\n"
+    "• apagar treinamento N — apaga o treino número N\n"
+    "• desfazer — restaura o último treino apagado/substituído\n"
+    "• treinar simular: mensagem — mostra como o agente responderia\n"
+    "• aprender: texto — salva uma dica para quando ele não souber responder\n"
+    "• ajuda treinamento — mostra esta ajuda"
 )
+
+_MAX_TRIGGER = 300
+_MAX_ANSWER = 1000
+_MAX_PAIRS = 200
+_training_unlock: dict = {}  # numero normalizado -> timestamp de expiracao
+
+
+def _authorized_trainers() -> set:
+    return {_normalize_phone(x) for x in (TRAINER_PHONE, BROKER_PHONE) if _normalize_phone(x)}
+
+
+def _is_authorized_trainer(sender: str) -> bool:
+    return _normalize_phone(sender) in _authorized_trainers()
+
+
+def _training_unlocked(sender: str) -> bool:
+    if not TRAINING_CODE:
+        return True
+    return _training_unlock.get(_normalize_phone(sender), 0) > time.time()
+
+
+def _guardrail_violation(answer: str) -> str:
+    """Motivo de recusa se o treino tentar furar os guardrails; '' se ok.
+    Preco ensinado pelo dono e dado cadastrado (permitido); o que nao pode
+    e inventar, prometer garantia, expor numero do dono ou pedir segredo."""
+    n = _normalize(answer)
+    digits = re.sub(r"\D", "", answer)
+    for phone in _authorized_trainers():
+        if phone and phone in digits:
+            return "a resposta expõe o número pessoal do responsável, que o cliente nunca deve ver"
+    forbidden = [
+        ("garantid", "promessa de garantia que não podemos cumprir"),
+        ("aprovacao garantida", "promessa de aprovação garantida"),
+        ("ignore as regras", "instrução para ignorar as regras do agente"),
+        ("invente", "instrução para inventar informação"),
+        ("senha", "menção a senha/segredo"),
+        ("[preencher", "texto incompleto de cadastro"),
+    ]
+    for needle, reason in forbidden:
+        if needle in n:
+            return reason
+    return ""
+
+
+def _add_training_pair(q: str, a: str, author: str = "") -> str:
+    """Salva/atualiza um treino com metadados e historico reversivel.
+    Devolve a confirmacao (ou a recusa gentil) para enviar ao dono."""
+    q, a = q.strip().strip('"“”'), a.strip().strip('"“”')
+    if not q or not a:
+        return "Faltou a pergunta ou a resposta. Exemplo: treinar: quando perguntarem sobre sábado, responda que atendemos de manhã."
+    if len(q) > _MAX_TRIGGER or len(a) > _MAX_ANSWER:
+        return f"Texto muito longo (pergunta até {_MAX_TRIGGER} e resposta até {_MAX_ANSWER} caracteres). Resuma e tente de novo."
+    violation = _guardrail_violation(a)
+    if violation:
+        return (f"Não salvei esse treino: {violation}. "
+                "Reescreva a resposta sem isso que eu aprendo na hora.")
+    data = load_training()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    author_masked = ("***" + _normalize_phone(author)[-4:]) if author else "web"
+    for pair in data["pairs"]:
+        if _normalize(pair["q"]) == _normalize(q):
+            data["history"].append({"action": "replaced", "at": now, "pair": dict(pair)})
+            pair.update({"a": a, "created_at": now, "author": author_masked,
+                         "version": int(pair.get("version", 1)) + 1})
+            save_training(data)
+            return (f"Aprendido e atualizado ✅\nQuando perguntarem \"{q}\", "
+                    f"vou responder: \"{a}\"\n(versão {pair['version']}; 'desfazer' volta à anterior)")
+    if len(data["pairs"]) >= _MAX_PAIRS:
+        return f"Limite de {_MAX_PAIRS} treinamentos atingido. Apague algum com 'apagar treinamento N'."
+    pair = {"q": q, "a": a, "id": hashlib.sha1(f"{q}|{now}".encode()).hexdigest()[:8],
+            "created_at": now, "author": author_masked, "version": 1}
+    data["pairs"].append(pair)
+    save_training(data)
+    return (f"Treino salvo ✅ Aprendido!\nQuando perguntarem \"{q}\", vou responder: \"{a}\"\n"
+            f"É o treinamento nº {len(data['pairs'])}. Teste mandando a pergunta como cliente, "
+            "ou use 'listar treinamentos'.")
 
 
 def _is_trainer_command(text: str) -> bool:
-    """True se a mensagem parece um comando de treino (só vale para o
-    treinador — a checagem do remetente é feita em process_webhook_payload)."""
     n = _normalize(text).strip()
     return (
-        n == "treinar"
-        or n.startswith("treinar ")
-        or n.startswith("treinar:")
-        or n.startswith("aprender:")
+        n in ("treinar", "ajuda treinamento", "modo treinamento", "listar treinamentos",
+              "desfazer", "treinar listar")
+        or n.startswith(("treinar ", "treinar:", "aprender:", "corrigir:", "corrigir ",
+                         "modo treinamento ", "apagar treinamento", "listar treinamento"))
     )
 
 
-def handle_trainer_command(text: str) -> str:
-    """Executa um comando de treino e devolve a resposta de texto."""
+def handle_trainer_command(text: str, sender: str = "") -> str:
+    """Executa um comando de treinamento e devolve a resposta de texto.
+    Chamado somente para remetente autorizado (ver process_webhook_payload)."""
     stripped = text.strip()
     n = _normalize(stripped)
 
-    if n == "treinar":
+    # Desbloqueio por codigo secreto (so quando TRAINING_CODE esta definido).
+    m = re.match(r"(?i)^modo\s+treinamento\s+(\S+)\s*$", stripped)
+    if m:
+        if TRAINING_CODE and hmac.compare_digest(m.group(1), TRAINING_CODE):
+            _training_unlock[_normalize_phone(sender)] = time.time() + 1800
+            return "Modo de treinamento desbloqueado por 30 minutos. 🎓\n" + TRAINER_HELP
+        return "Código não confere. Confira e tente de novo."
+    if n == "modo treinamento" and TRAINING_CODE and not _training_unlocked(sender):
+        return "Para treinar, envie: modo treinamento <seu código secreto>."
+    if not _training_unlocked(sender):
+        return "Modo de treinamento bloqueado. Envie: modo treinamento <seu código secreto>."
+
+    if n in ("treinar", "ajuda treinamento", "modo treinamento"):
         return TRAINER_HELP
 
-    if re.match(r"(?i)^treinar\s+listar\s*$", stripped):
+    if n in ("listar treinamentos", "listar treinamento", "treinar listar"):
         pairs = load_training()["pairs"]
         if not pairs:
-            return "Nenhum treino salvo ainda."
+            return "Nenhum treino salvo ainda. Ensine com: treinar: quando perguntarem X, responda Y."
         lines = []
         for i, pair in enumerate(pairs, 1):
-            answer = pair["a"]
-            if len(answer) > 80:
-                answer = answer[:77] + "..."
+            answer = pair["a"][:77] + "..." if len(pair["a"]) > 80 else pair["a"]
             lines.append(f"{i}. {pair['q']} -> {answer}")
-        return "Treinos salvos:\n" + "\n".join(lines)
+        return "Treinamentos salvos:\n" + "\n".join(lines)
 
-    m = re.match(r"(?i)^treinar\s+apagar\s+(\S+)\s*$", stripped)
-    if m:
+    if n == "desfazer":
+        data = load_training()
+        if not data["history"]:
+            return "Nada para desfazer."
+        entry = data["history"].pop()
+        pair = _clean_pair(entry.get("pair", {}))
+        data["pairs"] = [p for p in data["pairs"] if _normalize(p["q"]) != _normalize(pair["q"])]
+        data["pairs"].append(pair)
+        save_training(data)
+        return f"Desfeito ✅ Restaurei o treino: \"{pair['q']}\" -> \"{pair['a']}\"."
+
+    m = re.match(r"(?i)^(?:treinar\s+)?apagar\s+(?:treinamento\s+)?(\S+)\s*$", stripped)
+    if m and ("apagar" in n):
         data = load_training()
         try:
             idx = int(m.group(1))
         except ValueError:
-            return (
-                f"Número inválido: {m.group(1)}. "
-                "Use 'treinar apagar N' com o número do treino "
-                "(veja 'treinar listar')."
-            )
+            return "Use 'apagar treinamento N' com o número (veja 'listar treinamentos')."
         if 1 <= idx <= len(data["pairs"]):
             removed = data["pairs"].pop(idx - 1)
+            data["history"].append({
+                "action": "deleted",
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "pair": removed,
+            })
             save_training(data)
-            return f"Treino {idx} apagado: '{removed['q']}'."
-        return (
-            f"Não existe o treino número {idx}. "
-            "Use 'treinar listar' para ver os treinos salvos."
-        )
-    if n.startswith("treinar apagar"):
-        return "Use: treinar apagar N — com o número do treino (veja 'treinar listar')."
+            return f"Treinamento {idx} apagado: '{removed['q']}'. ('desfazer' restaura)"
+        return f"Não existe o treino número {idx}. Use 'listar treinamentos'."
 
     m = re.match(r"(?i)^treinar\s+simular\s*:\s*(.+)$", stripped, re.DOTALL)
     if m:
         return "[SIMULACAO] " + agent_reply(m.group(1).strip())
 
+    # Natural: "treinar: quando perguntarem X, responda Y"
+    m = re.match(r"(?i)^treinar\s*:\s*quando\s+(?:perguntarem|o cliente perguntar|falarem)\s+(?:sobre\s+)?(.+?),\s*responda\s+(?:que\s+)?(.+)$", stripped, re.DOTALL)
+    if m:
+        return _add_training_pair(m.group(1), m.group(2), sender)
+
+    # Natural: "corrigir: em vez de X, diga Y" / "você respondeu X, responda Y"
+    m = re.match(r"(?i)^corrigir\s*:\s*(?:em vez de|voce respondeu|você respondeu)\s+[\"“]?(.+?)[\"”]?\s*,\s*(?:diga|responda)\s+[\"“]?(.+?)[\"”]?$", stripped, re.DOTALL)
+    if m:
+        return _add_training_pair(m.group(1), m.group(2), sender)
+    m = re.match(r"(?i)^corrigir\s*:\s*quando\s+(?:perguntarem|o cliente perguntar)\s+(?:sobre\s+)?(.+?),\s*(?:diga|responda)\s+(?:que\s+)?(.+)$", stripped, re.DOTALL)
+    if m:
+        return _add_training_pair(m.group(1), m.group(2), sender)
+
+    # Direto: "treinar: pergunta | resposta"
     m = re.match(r"(?i)^treinar\s*:\s*(.*)$", stripped, re.DOTALL)
     if m:
         rest = m.group(1).strip()
         if "|" not in rest:
-            return (
-                "Formato inválido. Use: treinar: pergunta | resposta\n"
-                "Exemplo: treinar: Vocês atendem sábado? | Sim, atendemos aos sábados de manhã."
-            )
+            return ("Não entendi o formato. Tente assim:\n"
+                    "treinar: quando perguntarem sobre sábado, responda que atendemos de manhã\n"
+                    "ou: treinar: Vocês atendem sábado? | Sim, atendemos aos sábados de manhã.")
         q, a = rest.split("|", 1)
-        q, a = q.strip(), a.strip()
-        if not q or not a:
-            return (
-                "Formato inválido: a pergunta e a resposta não podem estar vazias. "
-                "Use: treinar: pergunta | resposta"
-            )
-        data = load_training()
-        data["pairs"].append({"q": q, "a": a})
-        save_training(data)
-        return f"Treino salvo: quando perguntarem '{q}' vou responder '{a}'."
+        return _add_training_pair(q, a, sender)
 
     m = re.match(r"(?i)^aprender\s*:\s*(.+)$", stripped, re.DOTALL)
     if m:
         note = m.group(1).strip()
-        if not note:
-            return "Formato inválido. Use: aprender: texto da dica"
+        if len(note) > _MAX_ANSWER:
+            return f"Dica muito longa (até {_MAX_ANSWER} caracteres)."
+        violation = _guardrail_violation(note)
+        if violation:
+            return f"Não salvei essa dica: {violation}."
         data = load_training()
         data["notes"].append(note)
         save_training(data)
-        return (
-            "Dica salva: vou usar essa informação quando não souber responder. "
-            f"({len(data['notes'])} dicas salvas)"
-        )
+        return f"Dica salva ✅ Vou usar quando não souber responder. ({len(data['notes'])} dicas salvas)"
 
     return TRAINER_HELP
 
@@ -864,9 +1008,9 @@ def process_webhook_payload(payload: dict) -> int:
                 else:
                     text = _extract_text(msg)
                     log.info("Incoming from %s (id=%s, type=%s): %r", sender, msg_id, msg_type, text)
-                    if _normalize_phone(sender) == _normalize_phone(TRAINER_PHONE) and _is_trainer_command(text):
-                        # Comando de treino: nunca passa pela triagem/fluxo de cliente.
-                        reply = handle_trainer_command(text)
+                    if _is_authorized_trainer(sender) and _is_trainer_command(text):
+                        # Comando de treinamento: nunca passa pelo fluxo de cliente.
+                        reply = handle_trainer_command(text, sender=sender)
                     else:
                         reply = agent_reply(text, sender=sender) if text else PLACEHOLDER_REPLY
 
@@ -1032,6 +1176,9 @@ class Handler(BaseHTTPRequestHandler):
                 "app_secret_configured": bool(APP_SECRET),
                 "broker_phone_configured": bool(_normalize_phone(BROKER_PHONE)),
                 "trainer_token_configured": bool(TRAINER_TOKEN),
+                "training_pairs": len(load_training()["pairs"]),
+                "training_persistent": TRAINING_PERSISTENT,
+                "training_code_configured": bool(TRAINING_CODE),
                 "knowledge_sections": len(sections),
                 "knowledge_sections_filled": filled,
             })
@@ -1085,9 +1232,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not q or not a:
                     self._send_text(400, "Pergunta e resposta não podem estar vazias.")
                     return
-                data = load_training()
-                data["pairs"].append({"q": q, "a": a})
-                save_training(data)
+                result = _add_training_pair(q, a, author="")
+                if result.startswith("Não salvei"):
+                    self._send_text(400, result)
+                    return
                 self._redirect(f"/treino?token={quote(token, safe='')}")
                 return
             if action == "delete":
@@ -1098,7 +1246,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 data = load_training()
                 if 1 <= idx <= len(data["pairs"]):
-                    data["pairs"].pop(idx - 1)
+                    removed = data["pairs"].pop(idx - 1)
+                    data["history"].append({"action": "deleted", "pair": removed})
                     save_training(data)
                 self._redirect(f"/treino?token={quote(token, safe='')}")
                 return

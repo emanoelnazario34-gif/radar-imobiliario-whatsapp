@@ -426,7 +426,7 @@ def main():
         training_path = tmp / "training.json"
         mock_log3 = tmp / "mock_sent3.jsonl"
         proc3 = start_server(PORT_TRAINER, mock_log3, trainer_token="treino_token_teste",
-                             training_path=training_path, rate_limit="50")
+                             training_path=training_path, rate_limit="50", broker_phone="5511900002222")
         try:
             up = wait_up(BASE_URL_TRAINER)
             check("Terceiro servidor (modo treino) sobe", up)
@@ -477,7 +477,7 @@ def main():
                 status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR5", TRAINER, "treinar"))
                 sent3 = read_mock_log(mock_log3)
                 check("'treinar' sozinho mostra a ajuda com os comandos",
-                      len(sent3) == 6 and "treinar listar" in sent3[5]["body"]
+                      len(sent3) == 6 and "listar treinamentos" in sent3[5]["body"]
                       and "aprender" in sent3[5]["body"],
                       f"(sent={sent3})")
 
@@ -485,7 +485,7 @@ def main():
                 status, _ = post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR6", TRAINER, "treinar: pergunta sem barra"))
                 sent3 = read_mock_log(mock_log3)
                 check("'treinar:' sem '|' explica o formato",
-                      len(sent3) == 7 and "treinar: pergunta | resposta" in sent3[6]["body"],
+                      len(sent3) == 7 and "quando perguntarem" in sent3[6]["body"],
                       f"(sent={sent3})")
 
                 # 26. Apagar + lista vazia
@@ -553,6 +553,63 @@ def main():
                                  body=form_body,
                                  headers={"Content-Type": "application/x-www-form-urlencoded"})
                 check("POST /treino sem token devolve 403", status == 403, f"(status={status})")
+                # 32. Comando natural "treinar: quando perguntarem X, responda Y"
+                base = len(read_mock_log(mock_log3))
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR20", TRAINER, "treinar: quando perguntarem sobre visita no sábado, responda que fazemos visitas sábado de manhã com agendamento"))
+                sent3 = read_mock_log(mock_log3)
+                check("Treino natural 'quando perguntarem' confirma aprendizado",
+                      len(sent3) == base + 1 and "Aprendido" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR21", "5511666665555", "Vocês fazem visita no sábado?"))
+                sent3 = read_mock_log(mock_log3)
+                check("Resposta treinada aplicada na conversa seguinte",
+                      "sábado de manhã com agendamento" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+
+                # 33. Corrigir natural + listar/apagar com nomes novos + desfazer
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR22", TRAINER, 'corrigir: em vez de "preço a negociar", diga "valores a partir de R$ 180 mil, conforme o imóvel"'))
+                sent3 = read_mock_log(mock_log3)
+                check("'corrigir: em vez de X, diga Y' aprende",
+                      "Aprendido" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR23", TRAINER, "listar treinamentos"))
+                sent3 = read_mock_log(mock_log3)
+                check("'listar treinamentos' lista numerado",
+                      "Treinamentos salvos" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+                saved = json.loads(training_path.read_text(encoding="utf-8"))
+                check("Treino salvo com metadados (id/data/autor/versao)",
+                      all(all(k in pr for k in ("id", "created_at", "author", "version")) for pr in saved["pairs"] if pr.get("id")),
+                      f"(training={saved})")
+                n_pairs = len(saved["pairs"])
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR24", TRAINER, f"apagar treinamento {n_pairs}"))
+                sent3 = read_mock_log(mock_log3)
+                check("'apagar treinamento N' apaga e oferece desfazer",
+                      "apagado" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR25", TRAINER, "desfazer"))
+                sent3 = read_mock_log(mock_log3)
+                check("'desfazer' restaura treino apagado",
+                      "Desfeito" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+
+                # 34. Guardrail: treino que expoe numero do dono / promete garantia e recusado
+                before = len(json.loads(training_path.read_text(encoding="utf-8"))["pairs"])
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR26", TRAINER, "treinar: contato direto | Ligue para 5594996642519 que eu resolvo"))
+                sent3 = read_mock_log(mock_log3)
+                check("Treino que expoe numero do dono e recusado",
+                      "Não salvei" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR27", TRAINER, "treinar: financiamento | Aprovação garantida para todo mundo"))
+                sent3 = read_mock_log(mock_log3)
+                check("Treino com garantia indevida e recusado",
+                      "Não salvei" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+                after = len(json.loads(training_path.read_text(encoding="utf-8"))["pairs"])
+                check("Recusas nao gravam treino", before == after, f"({before}->{after})")
+
+                # 35. Corretor (BROKER_PHONE) tambem treina; cliente nao
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR28", "5511900002222", "ajuda treinamento"))
+                sent3 = read_mock_log(mock_log3)
+                check("Corretor acessa ajuda de treinamento",
+                      "Modo de treinamento" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR29", "5511999998888", "ajuda treinamento"))
+                sent3 = read_mock_log(mock_log3)
+                check("Cliente nao ve o modo de treinamento",
+                      "Modo de treinamento" not in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+
         finally:
             proc3.terminate()
             try:
@@ -560,6 +617,31 @@ def main():
             except subprocess.TimeoutExpired:
                 proc3.kill()
 
+
+
+        # 36. Persistencia: novo processo com o mesmo training.json responde treinado
+        mock_log3b = tmp / "mock_sent3b.jsonl"
+        proc3b = start_server(PORT_TRAINER, mock_log3b, training_path=training_path, rate_limit="50")
+        try:
+            up = wait_up(BASE_URL_TRAINER)
+            check("Servidor reiniciado sobe (persistencia)", up)
+            if up:
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30", "5511666665555", "Vocês fazem visita no sábado?"))
+                sent3b = read_mock_log(mock_log3b)
+                check("Treino sobrevive a restart do processo",
+                      bool(sent3b) and "sábado de manhã com agendamento" in sent3b[-1]["body"],
+                      f"(sent={sent3b})")
+                status, body = http(BASE_URL_TRAINER, "GET", "/health")
+                health = json.loads(body)
+                check("/health informa treinos e persistencia",
+                      health.get("training_pairs", 0) >= 1 and "training_persistent" in health,
+                      f"(health={health})")
+        finally:
+            proc3b.terminate()
+            try:
+                proc3b.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc3b.kill()
 
         # --- Quarto servidor: corretor + sessao + regressoes (12/12/2026) ---
         mock_log4 = tmp / "mock_sent4.jsonl"
