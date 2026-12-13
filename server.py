@@ -257,6 +257,14 @@ def _get_session(sender: str) -> dict:
     if sess is None or now - sess["updated"] > _SESSION_TTL_SECONDS:
         sess = {"fields": {}, "notified": False, "updated": now}
         _sessions[sender] = sess
+    # Estado da conversa humanizada (13/12/2026): turnos p/ variar o
+    # fraseado, ultima pergunta feita (resposta curta), ultima resposta
+    # (nunca repetir identica) e modo simulacao do dono.
+    sess.setdefault("turns", 0)
+    sess.setdefault("last_reply", "")
+    sess.setdefault("asked", "")
+    sess.setdefault("handed_off", False)
+    sess.setdefault("sim", False)
     return sess
 
 
@@ -840,10 +848,8 @@ MEDIA_REPLY = (
 )
 
 PLACEHOLDER_REPLY = (
-    "Recebi sua mensagem! Para eu ajudar: você quer comprar ou alugar? "
-    "Qual o tipo de imóvel, em qual cidade/bairro, quantos quartos e qual "
-    "a faixa de orçamento? Com isso, direciono você para um corretor do "
-    "Radar Imobiliário. Se preferir, escreva 'falar com um corretor'."
+    "Entendi! Para eu te ajudar melhor: você está pensando em comprar "
+    "ou alugar um imóvel?"
 )
 
 # (palavras-chave normalizadas, secao em knowledge.md, rotulo para 'nao cadastrado')
@@ -868,11 +874,7 @@ _TOPIC_RULES = [
 # preço é sempre "a negociar" e depende do imóvel (ver knowledge.md).
 
 TRIAGE_QUESTION = (
-    "Claro! Para eu direcionar você ao corretor certo, me conta: "
-    "quer comprar ou alugar? Qual o tipo de imóvel? Em qual cidade/bairro? "
-    "Quantos quartos? E qual a faixa de orçamento? "
-    "Com essas respostas, um corretor do Radar Imobiliário vai assumir "
-    "e ajudar você."
+    "Claro! Me conta: você está pensando em comprar ou alugar?"
 )
 
 # (palavra normalizada, rótulo canônico) — ordem: formas mais longas primeiro.
@@ -910,7 +912,9 @@ _LOCATION_STOPWORDS = {"um", "uma", "uns", "umas", "casa", "apartamento",
                        "verdade", "minha", "meu", "sua", "seu", "frente",
                        "cima", "baixo", "hora", "momento", "sabado",
                        "sábado", "domingo", "geral", "torno", "maximo",
-                       "máximo", "minimo", "mínimo"}
+                       "máximo", "minimo", "mínimo", "fim", "quanto",
+                       "quanta", "qual", "quais", "onde", "quando", "como",
+                       "semana", "tempo", "media", "média", "torno"}
 
 
 _BEDROOM_WORDS = {"um": "1", "dois": "2", "duas": "2", "tres": "3",
@@ -971,6 +975,15 @@ def _extract_triage_details(incoming_text: str) -> dict:
         fields["location"] = ", ".join(
             f"{prep} {name}" for prep, name in _mentions[:2])
 
+    # Bairro solto antes do valor: "Turu por 200 mil reais" (transcricao
+    # real 13/12/2026) = bairro + orcamento, sem preposicao.
+    if "location" not in fields:
+        m = re.match(r"\s*([A-ZÀ-Ú][\wÀ-ú]+(?:\s+(?:de|do|da|dos|das)\s+[\wÀ-ú]+"
+                     r"|\s+[A-ZÀ-Ú][\wÀ-ú]+)?)\s+por\s+(?:r\$\s*)?\d",
+                     incoming_text)
+        if m and _normalize(m.group(1).split()[0]) not in _LOCATION_STOPWORDS:
+            fields["location"] = f"no {m.group(1).strip()}"
+
     for pattern in _LOCATION_PATTERNS:
         if "location" in fields:
             break
@@ -1023,6 +1036,10 @@ def _notify_broker(sender: str, summary: str, reason: str, force: bool = False) 
     """Avisa o corretor (BROKER_PHONE) com o resumo do lead, uma vez por
     sessao. Sem BROKER_PHONE, registra no log que NINGUEM foi avisado —
     o handoff nao e real ate o numero do corretor ser configurado."""
+    # Simulacao do dono ("avaliar atendimento"): NUNCA avisa corretor de
+    # verdade nem registra lead real.
+    if sender and sender.endswith("#sim"):
+        return
     sess = _get_session(sender) if sender else None
     if sess is not None and sess["notified"] and not force:
         return
@@ -1061,57 +1078,284 @@ def _flush_broker_notifications() -> None:
             log.exception("Failed to notify broker about lead %s", _mask_phone(sender))
 
 
+# ---------------------------------------------------------------------------
+# Conversa humanizada (13/12/2026, ordem de Emanoel apos teste real)
+# ---------------------------------------------------------------------------
+# Uma pergunta por vez, memoria de contexto, fraseado variado (nunca a
+# mesma resposta identica em sequencia), confirmacao natural do que foi
+# entendido e conducao ao corretor com resumo. Nada inventado: sem
+# imovel, preco ou disponibilidade fora do cadastro/treino do dono.
+
+_OPENERS = ("Perfeito", "Ótimo", "Entendido", "Boa", "Certo", "Show")
+_TYPE_ARTICLE = {"casa": "uma casa", "apartamento": "um apartamento",
+                 "terreno": "um terreno", "cobertura": "uma cobertura",
+                 "sobrado": "um sobrado", "kitnet": "uma kitnet",
+                 "studio": "um studio", "sala comercial": "uma sala comercial",
+                 "chácara": "uma chácara", "sítio": "um sítio",
+                 "imóvel": "um imóvel"}
+_NO_BEDROOM_TYPES = {"terreno", "sala comercial"}
+_DEFLECT = ("nao sei", "ainda nao sei", "tanto faz", "qualquer um",
+            "qualquer uma", "depois eu vejo", "depois vejo", "sem preferencia",
+            "nao tenho ideia", "a definir", "tanto faz pra mim")
+
+
+def _title_location(fragment: str) -> str:
+    """'em são luis, no turu' -> 'em São Luis, no Turu' (so capitaliza)."""
+    out = []
+    for part in fragment.split(", "):
+        words = part.split()
+        titled = [words[0]] + [w if w.lower() in ("de", "do", "da", "dos", "das")
+                                else w[:1].upper() + w[1:] for w in words[1:]]
+        out.append(" ".join(titled))
+    return ", ".join(out)
+
+
+def _field_phrase(key: str, value: str) -> str:
+    if key == "intent":
+        return {"comprar": "você quer comprar", "alugar": "você quer alugar",
+                "vender": "você quer vender"}.get(value, value)
+    if key == "type":
+        return _TYPE_ARTICLE.get(value, value)
+    if key == "location":
+        return _title_location(value)
+    if key == "bedrooms":
+        return value.replace("1 quartos", "1 quarto")
+    if key == "budget":
+        return value.replace("orçamento de", "na faixa de") \
+                    .replace("orçamento até", "até")
+    return value
+
+
+def _summary_phrase(fields: dict) -> str:
+    """Resumo natural so do que o cliente disse (nada inventado)."""
+    parts = []
+    intent = fields.get("intent")
+    if intent:
+        parts.append({"comprar": "comprar", "alugar": "alugar",
+                      "vender": "vender"}.get(intent, intent))
+    if fields.get("type") and fields["type"] != "imóvel":
+        parts.append(_TYPE_ARTICLE.get(fields["type"], fields["type"]))
+    if fields.get("location") and fields["location"] != "a definir":
+        parts.append(_title_location(fields["location"]))
+    if fields.get("bedrooms") and fields["bedrooms"] != "a definir":
+        parts.append(fields["bedrooms"].replace("1 quartos", "1 quarto"))
+    if fields.get("budget") and fields["budget"] != "a definir":
+        parts.append(_field_phrase("budget", fields["budget"]))
+    return ", ".join(parts)
+
+
+def _missing_fields(fields: dict) -> list:
+    """O que ainda falta perguntar, na ordem natural da conversa."""
+    missing = []
+    if "intent" not in fields:
+        missing.append("intent")
+    if "location" not in fields:
+        missing.append("location")
+    if not fields.get("type") or fields["type"] == "imóvel":
+        missing.append("type")
+    if "bedrooms" not in fields and fields.get("type") not in _NO_BEDROOM_TYPES:
+        missing.append("bedrooms")
+    if "budget" not in fields:
+        missing.append("budget")
+    return missing
+
+
+_QUESTIONS = {
+    "intent": ("Você está pensando em comprar ou alugar?",
+               "E me conta: a ideia é comprar ou alugar?",
+               "Você procura comprar ou alugar?"),
+    "location": ("Em qual bairro ou cidade você está pensando?",
+                 "E onde você imagina esse imóvel — qual bairro ou cidade?",
+                 "Tem alguma região em mente — qual bairro ou cidade?"),
+    "type": ("Você imagina casa, apartamento, terreno — o que combina mais com você?",
+             "E o tipo: casa, apartamento ou outro?",
+             "Prefere casa ou apartamento?"),
+    "bedrooms": ("Quantos quartos você precisa?",
+                 "E de quartos, quantos seriam o ideal?",
+                 "Quantos quartos fazem sentido para você?"),
+    "budget": ("Você tem uma faixa de valor em mente?",
+               "E de orçamento, tem algum teto em mente?",
+               "Qual faixa de preço você considera confortável?"),
+}
+_QUESTIONS_VENDER = dict(_QUESTIONS, budget=(
+    "Você já tem um valor em mente para a venda?",
+    "E quanto você pretende pedir por ele?",
+    "Tem um preço em mente para anunciar?"))
+
+
+def _next_question(fields: dict, sess: dict | None) -> tuple:
+    """(campo, pergunta) — uma so, variando o fraseado por turno."""
+    missing = _missing_fields(fields)
+    if not missing:
+        return "", ""
+    field = missing[0]
+    bank = _QUESTIONS_VENDER if fields.get("intent") == "vender" else _QUESTIONS
+    variants = bank[field]
+    turn = sess["turns"] if sess else 0
+    return field, variants[turn % len(variants)]
+
+
+def _remember_reply(sess: dict | None, reply: str) -> str:
+    if sess is not None:
+        sess["turns"] += 1
+        sess["last_reply"] = reply
+        sess["updated"] = time.time()
+    return reply
+
+
+def _closing_reply(fields: dict, sess: dict | None) -> str:
+    summary = _summary_phrase(fields)
+    variants = (
+        f"Então fechou assim: {summary}. Já passei tudo para um corretor do "
+        "Radar Imobiliário, que vai te chamar por aqui para continuar o "
+        "atendimento com as opções. Se lembrar de mais algum detalhe, pode "
+        "mandar que eu acrescento. 😊",
+        f"Perfeito, anotei tudo: {summary}. Um corretor do Radar Imobiliário "
+        "vai entrar em contato com você para continuar daqui. Qualquer "
+        "detalhe a mais que quiser contar, é só escrever aqui.",
+        f"Ótimo — ficou assim: {summary}. Vou direcionar você para um "
+        "corretor do Radar Imobiliário, que assume a conversa e te mostra "
+        "as opções. Obrigado pela confiança!",
+    )
+    turn = sess["turns"] if sess else 0
+    reply = variants[turn % len(variants)]
+    if sess is not None and reply == sess.get("last_reply"):
+        reply = variants[(turn + 1) % len(variants)]
+    return _remember_reply(sess, reply)
+
+
+def _short_answer_fields(incoming_text: str, sess: dict | None) -> dict:
+    """Resposta curta a pergunta anterior: 'Turu', '3', '200 mil', 'tanto faz'."""
+    if not sess or not sess.get("asked"):
+        return {}
+    asked = sess["asked"]
+    n = _normalize(incoming_text).strip(" .!")
+    if any(d in n for d in _DEFLECT):
+        return {asked: "a definir"}
+    if asked == "bedrooms":
+        m = re.fullmatch(r"(\d+)", n)
+        if m:
+            return {"bedrooms": f"{m.group(1)} quartos"}
+        if n in _BEDROOM_WORDS:
+            return {"bedrooms": f"{_BEDROOM_WORDS[n]} quartos"}
+    if asked == "location":
+        words = incoming_text.strip().strip(".,;").split()
+        if 1 <= len(words) <= 4 and not any(c.isdigit() for c in incoming_text) \
+                and _normalize(words[0]) not in _LOCATION_STOPWORDS:
+            return {"location": f"no {' '.join(words)}"}
+    if asked == "budget":
+        m = re.fullmatch(r"(\d[\d\.,]*)", n)
+        if m:
+            return {"budget": f"orçamento de R$ {m.group(1)}"}
+    if asked == "type":
+        for keyword, label in _PROPERTY_TYPES:
+            if n == keyword:
+                return {"type": label}
+    # Fora de ordem: cliente responde outra coisa que ainda falta
+    # ("Turu" quando a pergunta era comprar/alugar) — aproveita.
+    fields = sess.get("fields", {})
+    words = incoming_text.strip().strip(".,;").split()
+    if fields and "location" not in fields and 1 <= len(words) <= 3 \
+            and not any(c.isdigit() for c in incoming_text) \
+            and not re.search(r"\b(quero|preciso|procuro|comprar|alugar|"
+                              r"vender|casa|apartamento|terreno|imovel)\b", n) \
+            and _normalize(words[0]) not in _LOCATION_STOPWORDS \
+            and n not in ("oi", "ola", "bom dia", "boa tarde", "boa noite",
+                          "obrigado", "obrigada", "sim", "nao", "entendi",
+                          "certo", "ok", "beleza", "perfeito", "otimo",
+                          "valeu", "ta", "aham", "isso", "pode ser"):
+        return {"location": f"no {' '.join(words)}"}
+    if "bedrooms" not in fields and re.fullmatch(r"\d+", n):
+        return {"bedrooms": f"{n} quartos"}
+    return {}
+
+
 def _triage_reply(incoming_text: str, sender: str = "") -> str | None:
-    """Resposta de triagem, ou None se a mensagem não for sobre imóvel.
-    Acumula detalhes na sessao do remetente; com 2+ detalhes (desta ou de
-    mensagens anteriores) resume, avisa o corretor e direciona. Nunca
-    inventa imóveis nem preços."""
+    """Conversa humanizada de triagem, ou None se nao for sobre imovel.
+    Memoria de contexto na sessao, uma pergunta por vez, correcao de rumo
+    entendida, corretor avisado quando o lead qualifica (2+ detalhes) e
+    fechamento com resumo quando o essencial foi coletado. Nunca inventa
+    imoveis nem precos."""
     details = _extract_triage_details(incoming_text)
     sess = _get_session(sender) if sender else None
     had_session = bool(sess and sess["fields"])
-    if not details["is_triage"] and not (had_session and details["fields"]):
+    if not details["fields"]:
+        # Resposta curta so quando a extracao nao achou nada ("Cohab", "2",
+        # "tanto faz") — senao "studio" viraria tipo E bairro ao mesmo tempo.
+        for key, value in _short_answer_fields(incoming_text, sess).items():
+            details["fields"].setdefault(key, value)
+    if details["fields"] == {"type": "imóvel"} and not had_session:
+        return None  # "preço dos imóveis" nao e triagem
+    if not details["fields"] and not had_session:
         return None
+    if not details["fields"] and had_session:
+        # Mensagem sem detalhe novo no meio da conversa: retoma de onde
+        # parou com a proxima pergunta, sem repetir o interrogatorio.
+        merged = sess["fields"]
+        field, question = _next_question(merged, sess)
+        if not field:
+            return _closing_reply(merged, sess)
+        sess["asked"] = field
+        openers = ("Sem problema!", "Tranquilo!", "Entendi.", "Certo!")
+        reply = f"{openers[sess['turns'] % len(openers)]} {question}"
+        if reply == sess.get("last_reply"):
+            reply = f"{openers[(sess['turns'] + 1) % len(openers)]} {question}"
+        return _remember_reply(sess, reply)
+
+    previous = dict(sess["fields"]) if sess else {}
     if sess is not None:
         sess["fields"].update(details["fields"])
         sess["updated"] = time.time()
         merged = sess["fields"]
     else:
         merged = details["fields"]
+
+    # Lead qualificado: avisa o corretor uma vez (simulacao nao avisa).
     fragments = [merged[k] for k in ("intent", "type", "location", "bedrooms", "budget")
-                 if k in merged]
-    if len(fragments) >= 2:
-        understood = ", ".join(fragments)
-        if sender:
-            _notify_broker(sender, understood, "triagem")
-        return (
-            f"Perfeito, anotei: {understood}. "
-            "Vou direcionar você para um corretor do Radar Imobiliário, "
-            "que vai entrar em contato com você para continuar o atendimento. "
-            "Se quiser, já pode me dizer mais detalhes — e, se preferir falar "
-            "direto com um corretor, escreva 'falar com um corretor'."
-        )
-    if merged.get("intent") == "vender":
-        return ("Claro, um corretor pode ajudar você a vender. Me conta: "
-                "qual o tipo do imóvel, em qual cidade/bairro, quantos "
-                "quartos e qual o valor que você pretende? Com isso, "
-                "direciono você para um corretor do Radar Imobiliário.")
-    # Pergunta so o que falta, sem repetir o que o cliente ja disse.
-    missing = []
-    if "intent" not in merged:
-        missing.append("quer comprar ou alugar")
-    if "type" not in merged:
-        missing.append("qual o tipo de imóvel")
-    if "location" not in merged:
-        missing.append("em qual cidade/bairro")
-    if "bedrooms" not in merged:
-        missing.append("quantos quartos")
-    if "budget" not in merged:
-        missing.append("qual a faixa de orçamento")
-    if fragments and missing:
-        return (f"Anotei: {', '.join(fragments)}. "
-                f"Para direcionar você ao corretor certo, me conta também: "
-                f"{', '.join(missing)}?")
-    return TRIAGE_QUESTION
+                 if k in merged and merged[k] != "a definir"]
+    if sender and len(fragments) >= 2:
+        _notify_broker(sender, ", ".join(fragments), "triagem")
+
+    # Confirmacao natural do que mudou nesta mensagem.
+    changed = [k for k, v in details["fields"].items()
+               if previous.get(k) not in (None, v)]
+    new = [k for k in details["fields"] if k not in previous]
+    opener = _OPENERS[(sess["turns"] if sess else 0) % len(_OPENERS)]
+    if changed:
+        ack = ("Sem problema, ajustei: "
+               + ", ".join(_field_phrase(k, merged[k]) for k in changed
+                           if merged[k] != "a definir") + ".")
+    elif new:
+        phrases = [_field_phrase(k, merged[k]) for k in
+                   ("intent", "type", "location", "bedrooms", "budget")
+                   if k in new and merged[k] != "a definir"]
+        ack = f"{opener}, anotei: {', '.join(phrases)}." if phrases else f"{opener}!"
+    else:
+        ack = f"{opener}!"
+
+    missing = _missing_fields(merged)
+    # Fecha quando coletou o essencial, ou quando ja conversou bastante
+    # com intent+localizacao (nao fica interrogando para sempre).
+    core_done = not missing
+    enough = (sess is not None and sess["turns"] >= 6
+              and "intent" in merged and "location" in merged)
+    if core_done or enough:
+        if sess is not None:
+            sess["handed_off"] = True
+            sess["asked"] = ""
+        return _closing_reply(merged, sess)
+
+    field, question = _next_question(merged, sess)
+    if sess is not None:
+        sess["asked"] = field
+    # Toque humano ao confirmar bairro/cidade.
+    extra = ""
+    if "location" in new and merged.get("location"):
+        extra = " Boa região!"
+    reply = f"{ack}{extra} {question}"
+    if sess is not None and reply == sess.get("last_reply"):
+        reply = f"{ack} {question}"
+    return _remember_reply(sess, reply)
 
 
 def _keyword_hit(normalized: str, keyword: str) -> bool:
@@ -1231,9 +1475,11 @@ def _agent_reply_base(incoming_text: str, sender: str = "") -> str:
     if normalized.strip().strip("!.") in ("tchau", "ate mais", "ate logo", "falou"):
         return "Até mais! Quando precisar de um imóvel, é só escrever aqui. 👋"
     if not re.search(r"[a-z0-9]", normalized):
-        return ("Recebi sua mensagem! 😊 Me conta o que você procura: "
-                "comprar ou alugar, tipo de imóvel, cidade/bairro, quartos "
-                "e faixa de orçamento — ou escreva 'falar com um corretor'.")
+        sess = _get_session(sender) if sender else None
+        if sess is not None:
+            sess["asked"] = "intent"
+        return ("Recebi! 😊 Me conta: você está pensando em comprar "
+                "ou alugar um imóvel?")
     # Area de atendimento em linguagem natural ("qual bairro vcs atendem?").
     if (re.search(r"\b(atendem|atende|atendimento)\b", normalized)
             and re.search(r"\b(bairro|bairros|cidade|cidades|onde|regiao|area)\b", normalized)):
@@ -1254,23 +1500,54 @@ def _agent_reply_base(incoming_text: str, sender: str = "") -> str:
             if section_name == "Saudação":
                 greeting = (section_name, label)
                 continue
-            # Preco + triagem na mesma mensagem: nao perde o lead.
+            # Preco: responde sem inventar e a conversa continua de onde
+            # parou (uma pergunta por vez), sem perder o lead.
             if label == "preços":
+                filled = _filled_section(sections, section_name)
+                price_note = filled if filled else _not_configured(label)
                 triage = _triage_reply(incoming_text, sender=sender)
-                if triage is not None and "anotei" in triage:
-                    filled = _filled_section(sections, section_name)
-                    price_note = filled if filled else _not_configured(label)
-                    return f"{triage}\nSobre o preço: {price_note}"
+                if triage is not None:
+                    return f"Sobre o preço: {price_note}\n{triage}"
+                sess = _get_session(sender) if sender else None
+                if sess is not None:
+                    sess["asked"] = "intent"
+                return (f"{price_note} Me conta: você está pensando em "
+                        "comprar ou alugar?")
             filled = _filled_section(sections, section_name)
-            return filled if filled else _not_configured(label)
+            answer = filled if filled else _not_configured(label)
+            # No meio de uma triagem, responde e retoma com a proxima
+            # pergunta (contexto nao se perde).
+            sess = _get_session(sender) if sender else None
+            if sess is not None and sess["fields"]:
+                field, question = _next_question(sess["fields"], sess)
+                if field:
+                    sess["asked"] = field
+                    return f"{answer} {question}"
+            return answer
 
     triage = _triage_reply(incoming_text, sender=sender)
     if triage is not None:
         return triage
 
     if greeting:
+        sess = _get_session(sender) if sender else None
+        if sess is not None and sess["fields"]:
+            field, question = _next_question(sess["fields"], sess)
+            if field:
+                sess["asked"] = field
+                return _remember_reply(
+                    sess, f"Oi! A gente estava falando de "
+                          f"{_summary_phrase(sess['fields'])}. {question}")
         filled = _filled_section(sections, greeting[0])
-        return filled if filled else _not_configured(greeting[1])
+        base = filled if filled else _not_configured(greeting[1])
+        if sess is not None:
+            sess["asked"] = "intent"
+        # Uma pergunta so: se a saudacao cadastrada ja termina em
+        # pergunta, troca a ultima frase pela pergunta de intencao.
+        if base.rstrip().endswith("?"):
+            base = re.sub(r"[^.!?]*\?\s*$", "", base).strip()
+        return _remember_reply(
+            sess, f"{base} 😊 Você está pensando em comprar ou alugar?")
 
     # FAQ: melhor pontuacao por palavras inteiras (4+ letras) em comum;
     # exige 2+ para nao responder horario a pergunta de cidades.
@@ -1290,7 +1567,21 @@ def _agent_reply_base(incoming_text: str, sender: str = "") -> str:
         if _matching_words(incoming_text, note) >= 2:
             return note
 
-    return PLACEHOLDER_REPLY
+    # Desconhecido: uma pergunta so, fraseado variado, nunca repetido.
+    sess = _get_session(sender) if sender else None
+    variants = (
+        "Entendi! Para eu te ajudar melhor: você está pensando em comprar ou alugar um imóvel?",
+        "Certo! Me conta: você procura um imóvel para comprar ou para alugar?",
+        "Sem problema. Você quer comprar ou alugar? A partir daí eu te direciono certinho.",
+        "Boa! E aí, a ideia é comprar ou alugar?",
+    )
+    turn = sess["turns"] if sess else 0
+    reply = variants[turn % len(variants)]
+    if sess is not None and reply == sess.get("last_reply"):
+        reply = variants[(turn + 1) % len(variants)]
+    if sess is not None:
+        sess["asked"] = "intent"
+    return _remember_reply(sess, reply)
 
 
 # ---------------------------------------------------------------------------
@@ -1308,16 +1599,16 @@ TRAINER_MENU = (
     "• Corrigir: corrigir: em vez de \"preço a negociar\", diga \"valores a partir de R$ 180 mil\"\n"
     "• Ver o que já ensinou: listar treinamentos\n"
     "• Apagar: apagar treinamento N (ou desfazer)\n"
-    "• Testar o atendimento: avaliar atendimento\n"
+    "• Testar como cliente, ao vivo: avaliar atendimento (você conversa e eu atendo como cliente real; saia com 'sair da simulação')\n"
     "• Simular uma pergunta: treinar simular: vocês atendem sábado?\n"
-    "• Sair: sair do treinamento\n"
-    "Para testar como cliente, é só conversar normal (ex.: \"quero um imóvel no Turu\")."
+    "• Sair: sair do treinamento"
 )
 
 TRAINER_HELP = (
     "Modo de treinamento do Radar Imobiliário 🎓\n"
-    "Palavras-chave: *treinamento* (menu) · *avaliar atendimento* (testar) · "
-    "*sair do treinamento* (voltar ao normal).\n"
+    "Palavras-chave: *treinamento* (menu) · *avaliar atendimento* (simulação "
+    "ao vivo: você conversa como cliente e eu atendo humanizado; saia com "
+    "'sair da simulação') · *sair do treinamento* (voltar ao normal).\n"
     "Ensine o agente respondendo aqui, do seu número:\n"
     "• treinar: quando perguntarem sobre sábado, responda que atendemos de manhã\n"
     "• corrigir: em vez de \"preço a negociar\", diga \"valores a partir de R$ 180 mil\"\n"
@@ -1451,12 +1742,92 @@ def _add_training_pair_locked(q: str, a: str, author: str = "", replace: bool = 
             "— ou use 'listar treinamentos'.")
 
 
+# ---------------------------------------------------------------------------
+# Simulacao ao vivo do dono ("avaliar atendimento", 13/12/2026)
+# ---------------------------------------------------------------------------
+# O dono entra no papel de cliente e o agente atende humanizado, com
+# memoria de contexto da conversa simulada (sessao isolada "<numero>#sim").
+# Durante a simulacao NUNCA avisa corretor de verdade nem registra lead
+# real (_notify_broker suprime remetente "#sim"). Cliente comum nunca
+# entra: o roteamento so chama isto para numero autorizado.
+
+_SIM_ENTRY_EXACT = ("avaliar", "avaliacao", "avaliar atendimento",
+                    "avaliacao do atendimento", "testar atendimento",
+                    "simular cliente", "simulacao", "simular atendimento",
+                    "quero simular", "testar como cliente")
+_SIM_ENTRY_START = ("avaliar atendimento", "avaliar o atendimento",
+                    "quero simular", "simular como", "simula um cliente",
+                    "simular um cliente", "finge que sou um cliente",
+                    "fingir que sou um cliente", "como se eu fosse um cliente",
+                    "como se eu fosse cliente", "quero testar o atendimento",
+                    "quero avaliar o atendimento", "quero avaliar atendimento")
+_SIM_EXIT_EXACT = ("sair da simulacao", "encerrar simulacao",
+                   "encerrar avaliacao", "fim da simulacao",
+                   "sair da avaliacao", "terminar simulacao",
+                   "parar simulacao", "acabou a simulacao")
+
+
+def _is_simulation_entry(text: str) -> bool:
+    n = _normalize(_strip_speech_fillers(text)).strip(" .!")
+    return n in _SIM_ENTRY_EXACT or n.startswith(_SIM_ENTRY_START) \
+        or "como se eu fosse um cliente" in n \
+        or "como se eu fosse cliente" in n
+
+
+def _is_simulation_exit(text: str) -> bool:
+    n = _normalize(_strip_speech_fillers(text)).strip(" .!")
+    return n in _SIM_EXIT_EXACT or n.startswith(
+        ("sair da simulacao", "encerrar a simulacao", "encerrar avaliacao"))
+
+
+def _simulation_active(sender: str) -> bool:
+    sess = _sessions.get(sender)
+    return bool(sess and sess.get("sim"))
+
+
+def _enter_simulation(sender: str) -> str:
+    """Entra na simulacao ao vivo e ja cumprimenta como atendente."""
+    owner = _get_session(sender)
+    owner["sim"] = True
+    owner["updated"] = time.time()
+    # Conversa simulada comeca limpa, isolada da sessao real do dono.
+    _sessions.pop(sender + "#sim", None)
+    sim = _get_session(sender + "#sim")
+    sim["asked"] = "intent"
+    greeting = ("Olá! Aqui é o atendimento do Radar Imobiliário 😊 "
+                "Como posso ajudar você a encontrar o imóvel ideal? "
+                "Você está pensando em comprar ou alugar?")
+    _remember_reply(sim, greeting)
+    return ("🎭 Simulação ao vivo iniciada: a partir de agora vou te "
+            "atender como se você fosse um cliente de verdade. "
+            "Para sair, diga *sair da simulação*.\n\n" + greeting)
+
+
+def _exit_simulation(sender: str, to_menu: bool = False) -> str:
+    owner = _get_session(sender)
+    owner["sim"] = False
+    owner["updated"] = time.time()
+    sim = _sessions.pop(sender + "#sim", None)
+    summary = _summary_phrase(sim["fields"]) if sim and sim["fields"] else ""
+    lines = ["🎭 Simulação encerrada. Nenhum corretor foi avisado e nenhum "
+             "lead real foi registrado."]
+    if summary:
+        lines.append(f"Na simulação, o 'cliente' procurou: {summary}.")
+    lines.append("Quer corrigir alguma resposta? Ex.: corrigir: em vez de "
+                 "\"preço a negociar\", diga \"valores a partir de R$ 180 mil\". "
+                 "Ou diga *avaliar atendimento* para simular de novo.")
+    if to_menu:
+        lines.append("\n" + TRAINER_MENU)
+    return "\n".join(lines)
+
+
 def _is_trainer_command(text: str) -> bool:
     # Ditado por voz do teclado chega como texto, as vezes com muleta de
     # fala ("ó, quando perguntarem...") — limpar antes de reconhecer.
     n = _normalize(_strip_speech_fillers(text)).strip()
     return (
-        n in ("treinar", "treinamento", "treino", "ajuda", "ajuda treinamento",
+        _is_simulation_entry(text) or _is_simulation_exit(text)
+        or n in ("treinar", "treinamento", "treino", "ajuda", "ajuda treinamento",
               "menu treinamento", "modo treinamento", "listar treinamentos",
               "listar treinos", "desfazer", "treinar listar",
               "ver treinamentos", "ver treinos", "avaliar", "avaliacao",
@@ -1537,28 +1908,24 @@ def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
         return "Modo de treinamento bloqueado. Envie: modo treinamento <seu código secreto>."
 
     if n in ("sair do treinamento", "encerrar treinamento", "fechar treinamento"):
+        if _simulation_active(sender):
+            return _exit_simulation(sender)
         return ("Treinamento encerrado ✅ Voltamos ao atendimento normal. "
                 "Quando quiser, diga *treinamento* ou *avaliar atendimento*.")
 
+    if _is_simulation_exit(stripped):
+        return _exit_simulation(sender)
+
     if n in ("treinamento", "treino") or n.startswith(
             ("quero treinar", "quero treinamento", "quero o treinamento")):
+        if _simulation_active(sender):
+            return _exit_simulation(sender, to_menu=True)
         return TRAINER_MENU
 
-    if n in ("avaliar", "avaliacao", "avaliar atendimento",
-             "avaliacao do atendimento", "testar atendimento") \
-            or n.startswith(("avaliar atendimento", "avaliar o atendimento")):
-        # Avaliacao: simula clientes tipicos sem sessao/aviso ao corretor.
-        samples = ["oi", "quero um imovel em são luis no turu",
-                   "qual o preço dos imóveis?"]
-        lines = ["Avaliação do atendimento 🔎 (simulação, nada foi enviado a cliente)"]
-        for sample in samples:
-            reply = agent_reply(sample)
-            lines.append(f"\nCliente: \"{sample}\"\nAgente: {reply}")
-        lines.append(
-            "\nQuer corrigir alguma resposta? Ex.: corrigir: em vez de "
-            "\"preço a negociar\", diga \"valores a partir de R$ 180 mil\". "
-            "Ou diga *treinamento* para o menu.")
-        return "\n".join(lines)
+    if _is_simulation_entry(stripped):
+        # Simulacao AO VIVO: o dono conversa como cliente e o agente
+        # atende humanizado (nada de relatorio). Sem aviso ao corretor.
+        return _enter_simulation(sender)
 
     if n in ("treinar", "ajuda", "ajuda treinamento", "menu treinamento", "modo treinamento"):
         return TRAINER_HELP
@@ -2190,7 +2557,37 @@ def process_webhook_payload(payload: dict) -> int:
                 else:
                     text = _extract_text(msg)
                     log.info("Incoming from %s (type=%s, chars=%d)", _mask_phone(sender), msg_type, len(text))
-                    if AGENT_PERSONA != "vendedor" and _is_authorized_trainer(sender) and _has_pending_audio_confirmation(sender, text):
+                    if AGENT_PERSONA != "vendedor" and _is_authorized_trainer(sender) and _simulation_active(sender):
+                        # Simulacao ao vivo: dono no papel de cliente.
+                        # Saidas e correcoes continuam valendo; o resto e
+                        # atendimento humanizado na sessao isolada "#sim"
+                        # (sem aviso ao corretor nem lead real).
+                        if _is_simulation_exit(text) or _normalize(_strip_speech_fillers(text)).strip(" .!") in (
+                                "treinamento", "treino", "sair do treinamento"):
+                            reply = handle_trainer_command(text, sender=sender)
+                        elif _is_simulation_entry(text):
+                            sim = _get_session(sender + "#sim")
+                            if sim["fields"]:
+                                field, question = _next_question(sim["fields"], sim)
+                                sim["asked"] = field
+                                reply = _remember_reply(
+                                    sim, f"Claro! A gente estava falando de "
+                                         f"{_summary_phrase(sim['fields'])}. {question}"
+                                         if field else
+                                         "Claro! Me conta mais algum detalhe que eu acrescento aqui.")
+                            else:
+                                reply = _remember_reply(
+                                    sim, "Claro! Me conta: você está pensando "
+                                         "em comprar ou alugar?")
+                                sim["asked"] = "intent"
+                        elif _is_trainer_command(text):
+                            reply = (handle_trainer_command(text, sender=sender)
+                                     + "\n\n🎭 A simulação continua — converse como "
+                                       "cliente ou diga *sair da simulação*.")
+                        else:
+                            reply, photo = agent_reply_media(
+                                text, sender=sender + "#sim")
+                    elif AGENT_PERSONA != "vendedor" and _is_authorized_trainer(sender) and _has_pending_audio_confirmation(sender, text):
                         # "sim"/"nao" confirmando treino falado ambiguo.
                         reply = apply_spoken_training(text, sender)
                     elif AGENT_PERSONA != "vendedor" and _is_authorized_trainer(sender) and _normalize(_strip_speech_fillers(text)).strip(" .!") in (
@@ -2199,7 +2596,7 @@ def process_webhook_payload(payload: dict) -> int:
                         reply = ("Olá! Aqui é o atendimento do Radar Imobiliário. "
                                  "Reconheci seu número de dono/corretor ✅\n"
                                  "• Diga *treinamento* para ensinar o agente\n"
-                                 "• Diga *avaliar atendimento* para testar as respostas\n"
+                                 "• Diga *avaliar atendimento* para simular ao vivo: você conversa como cliente e eu atendo humanizado\n"
                                  "• Ou converse normal para testar como cliente.")
                     elif AGENT_PERSONA != "vendedor" and _is_authorized_trainer(sender) and _is_trainer_command(text):
                         # Comando de treinamento: nunca passa pelo fluxo de cliente.

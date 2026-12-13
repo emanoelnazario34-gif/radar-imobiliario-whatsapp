@@ -323,19 +323,19 @@ def main():
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.TRI1", "5511933332222", "Quero um apartamento"))
             sent = read_mock_log(mock_log)
             triage_body = (sent[-1]["body"] if sent else "").lower()
-            check("Triagem: 'Quero um apartamento' pergunta so o que falta (nao repete o tipo)",
-                  all(s in triage_body for s in (
-                      "comprar ou alugar", "cidade/bairro",
-                      "quantos quartos", "faixa de orçamento", "corretor",
-                  )) and "qual o tipo" not in triage_body, f"(body={triage_body!r})")
+            check("Triagem humanizada: 'Quero um apartamento' confirma e faz UMA pergunta",
+                  "apartamento" in triage_body and "comprar ou alugar" in triage_body
+                  and triage_body.count("?") == 1
+                  and "quantos quartos" not in triage_body, f"(body={triage_body!r})")
 
             # 15. Triagem com detalhes -> resumo + corretor, sem inventar imóveis/preços
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.TRI2", "5511922221111", "Quero comprar uma casa em São Paulo"))
             sent = read_mock_log(mock_log)
             summary_body = sent[-1]["body"] if sent else ""
-            check("Triagem com detalhes resume o entendido e direciona ao corretor, sem inventar preço",
-                  all(s in summary_body for s in ("comprar", "casa", "São Paulo", "corretor"))
-                  and "R$" not in summary_body,
+            check("Triagem com detalhes confirma o entendido e pergunta o proximo item, sem inventar preço",
+                  all(s in summary_body for s in ("comprar", "casa", "São Paulo"))
+                  and "quantos quartos" in summary_body.lower()
+                  and summary_body.count("?") == 1 and "R$" not in summary_body,
                   f"(body={summary_body!r})")
 
             # 16. Preço -> a negociar
@@ -354,24 +354,28 @@ def main():
             # (a) comprar casa: 1 detalhe -> perguntas; depois detalhes -> resumo
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-A1", "5511888880001", "Quero uma casa"))
             sent = read_mock_log(mock_log)
-            check("Demo (a): 'Quero uma casa' faz as perguntas de qualificação",
-                  sent and all(s in sent[-1]["body"].lower() for s in ("comprar ou alugar", "quantos quartos")),
+            check("Demo (a): 'Quero uma casa' confirma e faz uma pergunta",
+                  sent and "casa" in sent[-1]["body"].lower()
+                  and "comprar ou alugar" in sent[-1]["body"].lower()
+                  and sent[-1]["body"].count("?") == 1,
                   f"(sent={sent})")
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-A2", "5511888880001", "Quero comprar em São Paulo, 3 quartos"))
             sent = read_mock_log(mock_log)
-            check("Demo (a): detalhes resumem só o dito e direcionam ao corretor",
-                  sent and all(s in sent[-1]["body"] for s in ("comprar", "São Paulo", "3 quartos", "corretor")),
+            check("Demo (a): detalhes acumulam com contexto e pergunta o orçamento",
+                  sent and all(s in sent[-1]["body"] for s in ("comprar", "São Paulo", "3 quartos"))
+                  and sent[-1]["body"].count("?") == 1,
                   f"(sent={sent})")
             # (b) alugar apartamento, com orçamento do cliente
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-B1", "5511888880002", "Quero alugar um apartamento"))
             sent = read_mock_log(mock_log)
-            check("Demo (b): 'Quero alugar um apartamento' resume alugar + apartamento",
-                  sent and all(s in sent[-1]["body"] for s in ("alugar", "apartamento", "corretor")),
+            check("Demo (b): 'Quero alugar um apartamento' confirma e pergunta a região",
+                  sent and all(s in sent[-1]["body"] for s in ("alugar", "apartamento"))
+                  and sent[-1]["body"].count("?") == 1,
                   f"(sent={sent})")
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-B2", "5511888880002", "Quero alugar um apartamento de 2 quartos até R$ 2.500"))
             sent = read_mock_log(mock_log)
             check("Demo (b): orçamento do cliente é repetido, sem inventar preço de imóvel",
-                  sent and all(s in sent[-1]["body"] for s in ("2 quartos", "R$ 2.500", "corretor")),
+                  sent and all(s in sent[-1]["body"] for s in ("2 quartos", "R$ 2.500")),
                   f"(sent={sent})")
             # (c) preço -> horário -> corretor
             status, _ = post_webhook(BASE_URL, meta_payload("wamid.DEMO-C1", "5511888880003", "Qual é o preço dos imóveis?"))
@@ -640,14 +644,14 @@ def main():
                       f"(sent={sent3[-1:]})")
                 post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30d", TRAINER, "avaliar atendimento"))
                 sent3 = read_mock_log(mock_log3)
-                check("'avaliar atendimento' simula e mostra bairro Turu",
-                      "Avaliação do atendimento" in sent3[-1]["body"]
-                      and "turu" in sent3[-1]["body"].lower(),
+                check("'avaliar atendimento' entra em simulacao ao vivo humanizada",
+                      "Simulação ao vivo" in sent3[-1]["body"]
+                      and "comprar ou alugar" in sent3[-1]["body"],
                       f"(sent={sent3[-1:]})")
                 post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30e", TRAINER, "sair do treinamento"))
                 sent3 = read_mock_log(mock_log3)
-                check("'sair do treinamento' encerra",
-                      "encerrado" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+                check("'sair do treinamento' encerra (simulacao ativa)",
+                      "encerrada" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
                 post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30f", "5511999998888", "treinamento"))
                 sent3 = read_mock_log(mock_log3)
                 check("Cliente dizendo 'treinamento' nao entra nem ve comandos",
@@ -727,9 +731,11 @@ def main():
                 post_webhook(BASE_URL_BROKER, meta_payload("wamid.B4", "5511811110003", "apartamento"))
                 post_webhook(BASE_URL_BROKER, meta_payload("wamid.B5", "5511811110003", "3 quartos"))
                 sent4 = read_mock_log(mock_log4)
-                check("Sessao acumula fragmentos e resume comprar+apartamento+3 quartos",
-                      any(all(t in x["body"] for t in ("comprar", "apartamento", "3 quartos"))
-                          for x in sent4 if x["to"] == "5511811110003"),
+                bodies3 = [x["body"] for x in sent4 if x["to"] == "5511811110003"]
+                check("Sessao acumula fragmentos com contexto (comprar+apartamento+3 quartos)",
+                      bodies3 and "3 quartos" in bodies3[-1]
+                      and any("apartamento" in b for b in bodies3)
+                      and bodies3[-1].count("?") == 1,
                       f"(sent={sent4})")
                 broker_msgs = [x for x in sent4 if x["to"] == "5511900001111"]
                 check("Corretor avisado uma vez por sessao (3 leads = 3 avisos)",
@@ -793,11 +799,11 @@ def main():
             # Cliente em linguagem natural.
             body = send6("wamid.X11", "5511800000011", "nao quero comprar, quero alugar casa")
             check("Negacao: 'nao quero comprar, quero alugar' = alugar",
-                  "anotei: alugar, casa" in body, f"({body!r})")
+                  "você quer alugar" in body and "casa" in body, f"({body!r})")
             body = send6("wamid.X12", "5511800000012", "quero aluga um apto 2 qto no cohab ate 1500")
             check("Abreviacoes: aluga/apto/qto e bairro sem 'ate'",
-                  all(t in body for t in ("alugar", "apartamento", "em cohab,", "2 quartos"))
-                  and "cohab ate" not in body, f"({body!r})")
+                  all(t in body for t in ("alugar", "apartamento", "Cohab", "2 quartos"))
+                  and "cohab ate" not in body.lower(), f"({body!r})")
             body = send6("wamid.X13", "5511800000013", "qual bairro vcs atendem?")
             check("'qual bairro vcs atendem?' responde a area", "São Luís" in body, f"({body!r})")
             body = send6("wamid.X14", "5511800000014", "bom diaa")
@@ -831,6 +837,198 @@ def main():
                 proc6.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc6.kill()
+
+        # --- Oitavo servidor: simulacao ao vivo + humanizacao (13/12/2026) ---
+        # Ordem de Emanoel apos teste real: "avaliar atendimento" entra em
+        # atendimento simulado ao vivo humanizado, uma pergunta por vez,
+        # com memoria de contexto, sem repetir resposta identica e sem
+        # avisar corretor de verdade durante a simulacao.
+        mock_log8 = tmp / "mock_sent8.jsonl"
+        training8 = tmp / "training8.json"
+        proc8 = start_server(8771, mock_log8, training_path=training8,
+                             rate_limit="200", broker_phone="5511900004444")
+        try:
+            check("Oitavo servidor (humanizacao) sobe", wait_up("http://127.0.0.1:8771"))
+            _seq8 = [0]
+            def send8(sender, text):
+                _seq8[0] += 1
+                post_webhook("http://127.0.0.1:8771",
+                             meta_payload(f"wamid.H{_seq8[0]}", sender, text))
+                bodies = [x["body"] for x in read_mock_log(mock_log8)
+                          if x["to"] == sender]
+                return bodies[-1] if bodies else ""
+            def broker8():
+                return [x for x in read_mock_log(mock_log8)
+                        if x["to"] == "5511900004444"]
+
+            # A. Transcricao exata de Emanoel (13/12 15:15)
+            b = send8(TRAINER, "oi")
+            check("A1 dono reconhecido na saudacao", "dono/corretor" in b, f"({b!r})")
+            b = send8(TRAINER, "avaliar atendimento")
+            check("A2 avaliar entra em simulacao ao vivo (nao relatorio)",
+                  "Simulação ao vivo" in b and "comprar ou alugar" in b
+                  and "Cliente:" not in b, f"({b!r})")
+            b = send8(TRAINER, "quero simular como se eu fosse um cliente")
+            check("A3 'quero simular...' continua em personagem, sem interrogatorio",
+                  "comprar ou alugar" in b and b.count("?") == 1
+                  and "quantos quartos" not in b, f"({b!r})")
+            b = send8(TRAINER, "Turu por 200 mil reais")
+            check("A4 'Turu por 200 mil' entende bairro+orcamento e avanca",
+                  "Turu" in b and "200 mil" in b and "comprar ou alugar" in b
+                  and b.count("?") == 1, f"({b!r})")
+            b = send8(TRAINER, "quero comprar")
+            check("A5 contexto mantido: pergunta o tipo, nao repete bairro/orcamento",
+                  "casa" in b and "apartamento" in b and "Turu" not in b, f"({b!r})")
+            b = send8(TRAINER, "casa")
+            check("A6 tipo anotado, pergunta quartos", "quartos" in b, f"({b!r})")
+            b = send8(TRAINER, "3 quartos")
+            check("A7 fechamento com resumo completo e corretor",
+                  all(t in b for t in ("comprar", "casa", "Turu", "3 quartos",
+                                       "200 mil", "corretor")), f"({b!r})")
+            check("A8 simulacao NAO avisou corretor de verdade", broker8() == [],
+                  f"(broker={broker8()})")
+            b = send8(TRAINER, "sair da simulação")
+            check("A9 sair da simulacao resume e oferece corrigir",
+                  "Simulação encerrada" in b and "corrigir" in b
+                  and "Turu" in b, f"({b!r})")
+
+            # B. Perfil aluguel na simulacao, respostas curtas
+            b = send8(TRAINER, "avaliar atendimento")
+            b = send8(TRAINER, "oi")
+            check("B1 'oi' na simulacao e saudacao de cliente, sem menu do dono",
+                  "dono/corretor" not in b and "comprar ou alugar" in b, f"({b!r})")
+            b = send8(TRAINER, "quero alugar um apartamento")
+            check("B2 alugar+apartamento confirmados, pergunta regiao",
+                  "alugar" in b and "apartamento" in b and b.count("?") == 1, f"({b!r})")
+            b = send8(TRAINER, "Cohab")
+            check("B3 bairro solto 'Cohab' entendido", "Cohab" in b and "quartos" in b, f"({b!r})")
+            b = send8(TRAINER, "2")
+            check("B4 '2' solto = 2 quartos, pergunta orcamento",
+                  "2 quartos" in b and ("valor" in b or "orçamento" in b or "preço" in b), f"({b!r})")
+            b = send8(TRAINER, "até 1500")
+            check("B5 fechamento aluguel com resumo",
+                  all(t in b for t in ("alugar", "apartamento", "Cohab", "2 quartos", "1500", "corretor")),
+                  f"({b!r})")
+            b = send8(TRAINER, "treinamento")
+            check("B6 'treinamento' sai da simulacao e abre menu",
+                  "Simulação encerrada" in b and "Modo de treinamento" in b, f"({b!r})")
+            check("B7 corretor nunca avisado nas simulacoes", broker8() == [])
+
+            # C. Perfil vender, entrada direta por 'quero simular...'
+            b = send8(TRAINER, "quero simular como se eu fosse um cliente")
+            check("C1 entrada direta na simulacao", "Simulação ao vivo" in b, f"({b!r})")
+            b = send8(TRAINER, "quero vender minha casa")
+            check("C2 vender+casa, pergunta regiao", "vender" in b and b.count("?") == 1, f"({b!r})")
+            b = send8(TRAINER, "no Turu")
+            b = send8(TRAINER, "4 quartos")
+            check("C3 pergunta valor pretendido da venda",
+                  "valor" in b or "pretende" in b or "pedir" in b, f"({b!r})")
+            b = send8(TRAINER, "pretendo 350 mil")
+            check("C4 fechamento venda com resumo",
+                  all(t in b for t in ("vender", "casa", "Turu", "4 quartos", "350 mil", "corretor")),
+                  f"({b!r})")
+            b = send8(TRAINER, "encerrar avaliação")
+            check("C5 'encerrar avaliacao' sai da simulacao",
+                  "Simulação encerrada" in b, f"({b!r})")
+
+            # D. Cliente real: contexto fora de ordem
+            cli = "5511700000001"
+            b = send8(cli, "tenho 200 mil")
+            check("D1 orcamento primeiro e anotado", "200 mil" in b, f"({b!r})")
+            b = send8(cli, "Turu")
+            check("D2 bairro fora de ordem aproveitado", "Turu" in b, f"({b!r})")
+            b = send8(cli, "comprar")
+            b = send8(cli, "casa")
+            b = send8(cli, "3 quartos")
+            check("D3 fechamento fora de ordem com resumo completo",
+                  all(t in b for t in ("comprar", "casa", "Turu", "3 quartos", "200 mil")),
+                  f"({b!r})")
+            check("D4 cliente real qualificado avisou o corretor",
+                  len(broker8()) == 1, f"(broker={broker8()})")
+
+            # E. Correcao de rumo + deflexao de orcamento
+            cli = "5511700000002"
+            b = send8(cli, "quero comprar uma casa no Turu")
+            b = send8(cli, "na verdade quero alugar")
+            check("E1 correcao de rumo ajusta para alugar",
+                  "ajustei" in b and "alugar" in b, f"({b!r})")
+            b = send8(cli, "2 quartos")
+            b = send8(cli, "tanto faz")
+            check("E2 'tanto faz' no orcamento fecha sem inventar valor",
+                  "corretor" in b and "alugar" in b and "R$" not in b, f"({b!r})")
+
+            # F. Preco no meio da conversa nao quebra o contexto
+            cli = "5511700000003"
+            b = send8(cli, "quero comprar uma casa")
+            b = send8(cli, "qual o preço?")
+            check("F1 preco responde 'a negociar' e continua a conversa",
+                  "a negociar" in b and b.count("?") >= 1
+                  and ("bairro" in b or "região" in b or "cidade" in b), f"({b!r})")
+            b = send8(cli, "no Turu, 3 quartos, até 250 mil")
+            check("F2 contexto retomado fecha com resumo",
+                  all(t in b for t in ("comprar", "casa", "Turu", "3 quartos", "250 mil")),
+                  f"({b!r})")
+
+            # G. Cliente comum nunca entra em simulacao/treino
+            for i, phrase in enumerate(("avaliar atendimento",
+                                        "quero simular como se eu fosse um cliente",
+                                        "treinamento", "sair da simulação")):
+                b = send8(f"551170000001{i}", phrase)
+                check(f"G{i+1} cliente nao ve simulacao/menu: {phrase!r}",
+                      "Simulação" not in b and "Modo de treinamento" not in b
+                      and "treinar:" not in b, f"({b!r})")
+
+            # H. Nenhuma resposta identica em sequencia
+            cli = "5511700000020"
+            bodies = [send8(cli, t) for t in
+                      ("hmm", "sei la", "entao", "pois e", "quero comprar",
+                       "quero comprar", "casa", "casa")]
+            check("H1 respostas variadas, nenhuma identica em sequencia",
+                  all(bodies[i] != bodies[i + 1] for i in range(len(bodies) - 1)),
+                  f"({bodies})")
+            check("H2 uma pergunta por vez nas respostas de triagem",
+                  all(b.count("?") <= 1 for b in bodies), f"({bodies})")
+
+            # I. Sem invencao: preco e disponibilidade
+            cli = "5511700000021"
+            b = send8(cli, "tem casa disponivel no Turu por 180 mil?")
+            check("I1 nao afirma disponibilidade nem preco de imovel",
+                  "temos" not in b.lower() and "disponível" not in b
+                  and "disponivel" not in b.lower(), f"({b!r})")
+            b = send8(cli, "qual o preco dela?")
+            check("I2 preco segue 'a negociar' sem cadastro",
+                  "a negociar" in b, f"({b!r})")
+
+            # J. Corrigir durante a simulacao mantem a simulacao
+            b = send8(TRAINER, "avaliar atendimento")
+            b = send8(TRAINER, 'corrigir: em vez de "preço a negociar", diga "valores a partir de R$ 180 mil"')
+            check("J1 corrigir na simulacao salva e avisa que continua",
+                  "Correção" in b and "simulação continua" in b, f"({b!r})")
+            b = send8(TRAINER, "qual o preço dos imóveis?")
+            check("J2 correcao vale dentro da simulacao", "R$ 180 mil" in b, f"({b!r})")
+            b = send8(TRAINER, "falar com um corretor")
+            check("J3 handoff na simulacao responde sem avisar corretor real",
+                  "corretor" in b and len(broker8()) == 5, f"({b!r} broker={broker8()})")
+            b = send8(TRAINER, "sair da simulação")
+            check("J4 sai da simulacao apos corrigir/handoff",
+                  "Simulação encerrada" in b, f"({b!r})")
+
+            # K. Terreno nao pergunta quartos
+            cli = "5511700000022"
+            b = send8(cli, "quero comprar um terreno no Turu")
+            check("K1 terreno pula quartos e pergunta orcamento",
+                  "quartos" not in b and ("valor" in b or "orçamento" in b or "preço" in b),
+                  f"({b!r})")
+            b = send8(cli, "100 mil")
+            check("K2 fechamento terreno com resumo",
+                  all(t in b for t in ("comprar", "terreno", "Turu", "100 mil", "corretor")),
+                  f"({b!r})")
+        finally:
+            proc8.terminate()
+            try:
+                proc8.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc8.kill()
 
         # --- Quinto servidor: sem APP_SECRET e sem mock -> webhook rejeita ---
         mock_log5 = tmp / "mock_sent5.jsonl"
