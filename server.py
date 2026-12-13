@@ -18,7 +18,9 @@ Variaveis de ambiente (ver .env.example):
     WHATSAPP_BUSINESS_ACCOUNT_ID   ID da conta do WhatsApp Business (WABA / Messaging account)
     KNOWLEDGE_PATH                 Caminho de knowledge.md (padrao: knowledge.md ao lado deste arquivo)
     TRAINING_PATH                  Caminho de training.json (padrao: training.json ao lado deste arquivo)
-    TRAINER_PHONE                  Numero do treinador (so digitos, padrao: 5594996642519).
+    TRAINER_PHONE                  Numero do treinador (so digitos). SEM padrao:
+                                   sem TRAINER_PHONE/BROKER_PHONE ninguem treina
+                                   (fail-closed; nunca herdar o dono de outro agente).
     BROKER_PHONE                   Numero do corretor que recebe o resumo do lead
                                    (so digitos, com DDI+DDD). Sem ele, o handoff
                                    fica so no log — nenhum corretor e avisado.
@@ -134,7 +136,7 @@ TRAINING_PATH = Path(os.environ.get(
 ))
 # Persistente de verdade so com volume/disco apontado explicitamente.
 TRAINING_PERSISTENT = bool(_volume_path) or bool(os.environ.get("TRAINING_PATH"))
-TRAINER_PHONE = os.environ.get("TRAINER_PHONE", "5594996642519")
+TRAINER_PHONE = os.environ.get("TRAINER_PHONE", "")  # sem padrao: fail-closed
 BROKER_PHONE = os.environ.get("BROKER_PHONE", "")
 TRAINER_TOKEN = os.environ.get("TRAINER_TOKEN", "")
 # API de gestao (Muse do cliente): token dedicado ou o do treinador.
@@ -145,6 +147,14 @@ AGENT_DATA_PATH = Path(os.environ.get(
 ))
 AGENT_DATA_PERSISTENT = bool(_volume_path) or bool(os.environ.get("AGENT_DATA_PATH"))
 TRAINING_CODE = os.environ.get("TRAINING_CODE", "")
+# Persona da instancia: "radar" (atendimento, padrao — producao atual) ou
+# "vendedor" (agente vendedor/demo da fabrica, em numero proprio; ver
+# vendedor.py). Instancias separadas: o vendedor nunca roda no numero do
+# Radar e vice-versa.
+AGENT_PERSONA = os.environ.get("AGENT_PERSONA", "radar").strip().lower()
+AGENT_LABEL = os.environ.get("AGENT_LABEL", "").strip() or (
+    "agente vendedor da fábrica" if AGENT_PERSONA == "vendedor"
+    else "Radar Imobiliário")
 # Transcricao de audio (treinamento por audio do dono; cliente tambem pode
 # ser atendido a partir da transcricao). Chave so de variavel de ambiente.
 TRANSCRIPTION_PROVIDER = os.environ.get("TRANSCRIPTION_PROVIDER", "groq").strip().lower()
@@ -211,12 +221,23 @@ def _is_duplicate(msg_id: str) -> bool:
     return False
 
 
+def _mask_phone(phone: str) -> str:
+    """Telefone mascarado para log: so os 4 ultimos digitos (LGPD)."""
+    digits = re.sub(r"\D", "", phone or "")
+    return ("***" + digits[-4:]) if len(digits) >= 4 else "***"
+
+
 def _normalize_phone(phone: str) -> str:
-    """So digitos; numero brasileiro de 12 digitos (sem o 9) ganha o 9,
-    para o wa_id da Meta (13 digitos) casar com o numero configurado."""
+    """Forma canonica: 55 + DDD + 9 + 8 digitos. Aceita com/sem 55 e
+    com/sem o 9, para o wa_id da Meta casar com TRAINER_PHONE/BROKER_PHONE
+    em qualquer formato configurado (licao 13/12/2026)."""
     digits = re.sub(r"\D", "", phone or "")
     if len(digits) == 12 and digits.startswith("55"):
         digits = digits[:4] + "9" + digits[4:]
+    elif len(digits) == 11 and not digits.startswith("55"):
+        digits = "55" + digits
+    elif len(digits) == 10 and not digits.startswith("55"):
+        digits = "55" + digits[:2] + "9" + digits[2:]
     return digits
 
 
@@ -387,8 +408,13 @@ def load_training(path: Path = TRAINING_PATH) -> dict:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        log.warning("training.json invalido em %s — ignorando", path)
-        return _empty_training()
+        # Corrompido nao vira "vazio" silencioso: tenta o .bak bom.
+        try:
+            raw = json.loads(path.with_suffix(".json.bak").read_text(encoding="utf-8"))
+            log.error("training.json invalido em %s — recuperado do .bak", path)
+        except (OSError, json.JSONDecodeError):
+            log.error("training.json invalido em %s e sem .bak valido", path)
+            return _empty_training()
     if isinstance(raw, list):
         data = _empty_training()
         data["pairs"] = [_clean_pair(p) for p in raw if isinstance(p, dict)]
@@ -411,8 +437,10 @@ def save_training(data: dict, path: Path = TRAINING_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         try:
-            path.with_suffix(".json.bak").write_bytes(path.read_bytes())
-        except OSError:
+            current = path.read_bytes()
+            json.loads(current.decode("utf-8"))  # so backup de versao valida
+            path.with_suffix(".json.bak").write_bytes(current)
+        except (OSError, ValueError, UnicodeDecodeError):
             pass
     tmp_path = path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -421,12 +449,30 @@ def save_training(data: dict, path: Path = TRAINING_PATH) -> None:
     _training_cache["data"] = data
 
 
+def _word_matches(word: str, tokens) -> bool:
+    """Palavra inteira com tolerancia a plural/flexao curta (sabado/
+    sabados, atendem/atende); substring solta nao casa (casa nao casa
+    dentro de casamento, azul nao casa em azulado)."""
+    for token in tokens:
+        if token == word:
+            return True
+        if len(word) >= 5 and abs(len(token) - len(word)) <= 2:
+            prefix = 0
+            for a, b in zip(word, token):
+                if a != b:
+                    break
+                prefix += 1
+            if prefix >= len(word) - 2:
+                return True
+    return False
+
+
 def _matching_words(text: str, reference: str) -> int:
     """Quantas palavras de 4+ letras de `reference` aparecem em `text`
-    (normalizadas, comparacao por substring — mesmo estilo do FAQ)."""
+    (normalizadas, por palavra inteira com flexao curta)."""
     ref_words = [w for w in re.findall(r"[a-z0-9]+", _normalize(reference)) if len(w) >= 4]
-    incoming = _normalize(text)
-    return sum(1 for w in ref_words if w in incoming)
+    tokens = re.findall(r"[a-z0-9]+", _normalize(text))
+    return sum(1 for w in ref_words if _word_matches(w, tokens))
 
 
 # ---------------------------------------------------------------------------
@@ -465,8 +511,12 @@ def load_agent_data(path: Path = AGENT_DATA_PATH) -> dict:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        log.warning("agent_data.json invalido em %s — ignorando", path)
-        return _empty_agent_data()
+        try:
+            raw = json.loads(path.with_suffix(".json.bak").read_text(encoding="utf-8"))
+            log.error("agent_data.json invalido em %s — recuperado do .bak", path)
+        except (OSError, json.JSONDecodeError):
+            log.error("agent_data.json invalido em %s e sem .bak valido", path)
+            return _empty_agent_data()
     data = _empty_agent_data()
     if isinstance(raw, dict):
         data["catalog"] = [i for i in (raw.get("catalog") or []) if isinstance(i, dict)]
@@ -483,8 +533,10 @@ def save_agent_data(data: dict, path: Path = AGENT_DATA_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         try:
-            path.with_suffix(".json.bak").write_bytes(path.read_bytes())
-        except OSError:
+            current = path.read_bytes()
+            json.loads(current.decode("utf-8"))  # so backup de versao valida
+            path.with_suffix(".json.bak").write_bytes(current)
+        except (OSError, ValueError, UnicodeDecodeError):
             pass
     tmp_path = path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -511,8 +563,17 @@ def _valid_photo_url(url: str) -> bool:
         parsed = urlparse(url)
     except ValueError:
         return False
-    return (parsed.scheme == "https" and bool(parsed.hostname)
-            and "." in parsed.hostname
+    host = (parsed.hostname or "").lower()
+    if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
+        parts = [int(x) for x in host.split(".")]
+        private = (parts[0] in (0, 10, 127) or parts[:2] == [169, 254]
+                   or parts[:2] == [192, 168]
+                   or (parts[0] == 172 and 16 <= parts[1] <= 31))
+        if private:
+            return False
+    return (parsed.scheme == "https" and bool(host)
+            and "." in host and host != "localhost"
+            and not host.endswith((".local", ".internal"))
             and not parsed.username and not parsed.password)
 
 
@@ -541,7 +602,7 @@ def validate_catalog_item(raw) -> tuple:
         return None, "price deve ser o preco cadastrado pelo dono (ex.: 'R$ 350.000') ou vazio"
     if photo_url and not _valid_photo_url(photo_url):
         return None, "photo_url deve ser URL publica https valida (sem login/senha na URL)"
-    for field_text in (name, description, price):
+    for field_text in (name, description, price, " ".join(tags)):
         violation = _guardrail_violation(field_text)
         if violation:
             return None, f"recusado pelos guardrails: {violation}"
@@ -565,10 +626,15 @@ def publish_catalog(items_raw: list, replace_all: bool) -> tuple:
         items.append(item)
     with _agent_data_lock:
         data = load_agent_data()
+        if not replace_all:
+            merged_ids = {i["id"] for i in data["catalog"]} | {i["id"] for i in items}
+            if len(merged_ids) > _MAX_CATALOG_ITEMS:
+                return None, f"catalogo ate {_MAX_CATALOG_ITEMS} itens"
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         data["history"].append({
             "action": "catalog", "at": now,
-            "catalog": data["catalog"], "catalog_version": data["catalog_version"],
+            "catalog": [dict(i) for i in data["catalog"]],
+            "catalog_version": data["catalog_version"],
         })
         data["history"] = data["history"][-100:]
         if replace_all:
@@ -581,12 +647,14 @@ def publish_catalog(items_raw: list, replace_all: bool) -> tuple:
             by_id = {i["id"]: i for i in data["catalog"]}
             for item in items:
                 by_id[item["id"]] = item
-            if len(by_id) > _MAX_CATALOG_ITEMS:
-                return None, f"catalogo ate {_MAX_CATALOG_ITEMS} itens"
             data["catalog"] = list(by_id.values())
         data["catalog_version"] = int(data["catalog_version"]) + 1
+        published_ids = {i["id"] for i in items}
         for item in data["catalog"]:
-            item.setdefault("updated_at", now)
+            if item["id"] in published_ids:
+                item["updated_at"] = now
+            else:
+                item.setdefault("updated_at", now)
         save_agent_data(data)
         return {"catalog_version": data["catalog_version"],
                 "items": len(data["catalog"])}, ""
@@ -601,8 +669,10 @@ def delete_catalog_item(item_id: str) -> tuple:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         data["history"].append({
             "action": "catalog", "at": now,
-            "catalog": data["catalog"], "catalog_version": data["catalog_version"],
+            "catalog": [dict(i) for i in data["catalog"]],
+            "catalog_version": data["catalog_version"],
         })
+        data["history"] = data["history"][-100:]
         data["catalog"] = remaining
         data["catalog_version"] = int(data["catalog_version"]) + 1
         save_agent_data(data)
@@ -621,8 +691,10 @@ def revert_catalog() -> tuple:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         data["history"].append({
             "action": "catalog", "at": now,
-            "catalog": data["catalog"], "catalog_version": data["catalog_version"],
+            "catalog": [dict(i) for i in data["catalog"]],
+            "catalog_version": data["catalog_version"],
         })
+        data["history"] = data["history"][-100:]
         data["catalog"] = last.get("catalog") or []
         data["catalog_version"] = int(data["catalog_version"]) + 1
         save_agent_data(data)
@@ -734,6 +806,20 @@ HANDOFF_KEYWORDS = (
     "chamar um corretor",
     "quero um atendente",
 )
+
+
+def _privacy_request(text: str) -> str:
+    """'optout', 'erasure' ou '' — pedido LGPD do cliente final."""
+    n = _normalize(text).strip(" .!")
+    if n in ("sair", "parar", "cancelar", "descadastrar", "stop",
+             "nao quero mais", "me tira da lista", "remover meu numero"):
+        return "optout"
+    if any(k in n for k in ("apague meus dados", "apagar meus dados",
+                            "exclua meus dados", "excluir meus dados",
+                            "excluir meu cadastro", "apagar meu cadastro",
+                            "remover meus dados", "esqueca meus dados")):
+        return "erasure"
+    return ""
 
 
 def is_handoff_request(text: str) -> bool:
@@ -861,7 +947,33 @@ def _extract_triage_details(incoming_text: str) -> dict:
             fields["type"] = label
             break
 
+    # Cidade + bairro na mesma frase ("em são luis no maranhão no turu"):
+    # anotar os dois, sem o estado — antes o bairro se perdia (13/12/2026).
+    _states = {"maranhao", "para", "piaui", "ceara", "bahia", "goias",
+               "minas gerais", "sao paulo", "rio de janeiro", "parana",
+               "pernambuco", "amazonas", "tocantins", "brasil"}
+    _mentions = []
+    for _m in re.finditer(
+            r"\b(em|no|na)\s+(s[aã]o\s+[\wÀ-ú]+|santa\s+[\wÀ-ú]+|"
+            r"santo\s+[\wÀ-ú]+|[a-zà-ú]{3,}(?:\s+(?:de|do|da)\s+[a-zà-ú]+)?)",
+            incoming_text, re.IGNORECASE):
+        _name = _m.group(2).strip().rstrip(".,;")
+        _name = re.split(r"\s+(?:perto|com|para|que|ate|até|quero|pra|por)(?:\s+|$)",
+                         _name, flags=re.IGNORECASE)[0].strip()
+        _norm_name = _normalize(_name)
+        if (_norm_name in _states
+                or _normalize(_name.split()[0]) in _LOCATION_STOPWORDS
+                or _normalize(_name.split()[0]) in ("bairro", "cidade")
+                or any(_norm_name == _normalize(n) for _, n in _mentions)):
+            continue
+        _mentions.append((_m.group(1).lower(), _name))
+    if len(_mentions) >= 2:
+        fields["location"] = ", ".join(
+            f"{prep} {name}" for prep, name in _mentions[:2])
+
     for pattern in _LOCATION_PATTERNS:
+        if "location" in fields:
+            break
         m = re.search(pattern, incoming_text, re.IGNORECASE)
         if m:
             location = m.group(1).strip().rstrip(".,;")
@@ -907,19 +1019,19 @@ def _extract_triage_details(incoming_text: str) -> dict:
             "is_triage": bool(fields.get("intent") or fields.get("type"))}
 
 
-def _notify_broker(sender: str, summary: str, reason: str) -> None:
+def _notify_broker(sender: str, summary: str, reason: str, force: bool = False) -> None:
     """Avisa o corretor (BROKER_PHONE) com o resumo do lead, uma vez por
     sessao. Sem BROKER_PHONE, registra no log que NINGUEM foi avisado —
     o handoff nao e real ate o numero do corretor ser configurado."""
     sess = _get_session(sender) if sender else None
-    if sess is not None and sess["notified"]:
+    if sess is not None and sess["notified"] and not force:
         return
     if sess is not None:
         sess["notified"] = True
     broker = _normalize_phone(BROKER_PHONE)  # envio adiado p/ depois da resposta ao cliente
     if not broker:
         log.warning("BROKER_NOT_CONFIGURED — lead de %s (%s) NAO avisado a "
-                    "nenhum corretor: %s", sender, reason, summary)
+                    "nenhum corretor", _mask_phone(sender), reason)
         return
     if broker == _normalize_phone(sender):
         return
@@ -935,13 +1047,18 @@ def _flush_broker_notifications() -> None:
         try:
             send_whatsapp_message(
                 to=broker,
-                body=(f"Novo lead do Radar Imobiliário ({reason}).\n"
+                body=(f"Novo lead — {AGENT_LABEL} ({reason}).\n"
                       f"Cliente: +{sender}\nResumo: {summary}\n"
-                      "Assuma a conversa pelo WhatsApp Business do número comercial."),
+                      "Assuma a conversa pelo número comercial do agente."),
             )
-            log.info("Broker notified about lead %s (%s)", sender, reason)
+            log.info("Broker notified about lead %s (%s)", _mask_phone(sender), reason)
         except Exception:
-            log.exception("Failed to notify broker about lead %s", sender)
+            # Falha de envio nao marca como avisado: proxima mensagem
+            # do cliente tenta avisar de novo (sem perder o lead em silencio).
+            sess = _sessions.get(sender)
+            if sess is not None:
+                sess["notified"] = False
+            log.exception("Failed to notify broker about lead %s", _mask_phone(sender))
 
 
 def _triage_reply(incoming_text: str, sender: str = "") -> str | None:
@@ -1061,12 +1178,27 @@ def _agent_reply_base(incoming_text: str, sender: str = "") -> str:
     Nunca inventa dados do negocio: secao com [PREENCHER] = 'ainda nao
     cadastrada' + oferta de humano. Com sender, acumula a triagem na
     sessao e avisa o corretor (BROKER_PHONE) no handoff/triagem completa."""
+    privacy = _privacy_request(incoming_text)
+    if privacy:
+        if sender:
+            if privacy == "erasure":
+                _notify_broker(sender, "cliente pediu exclusao dos dados (LGPD)",
+                               "exclusao de dados", force=True)
+            _sessions.pop(sender, None)  # apaga a sessao/triagem em memoria
+        if privacy == "erasure":
+            return ("Entendido. Apaguei os dados desta conversa aqui no "
+                    "atendimento automatizado e avisei o responsável para "
+                    "excluir o seu contato e o histórico nos nossos "
+                    "registros. Se precisar de algo depois, é só escrever "
+                    "aqui de novo.")
+        return ("Tudo bem, encerrei por aqui e não vou insistir. "
+                "Se um dia quiser retomar, é só escrever aqui de novo.")
     if is_handoff_request(incoming_text):
-        log.warning("HUMAN_HANDOFF needed — sender asked for a human: %r", incoming_text)
+        log.warning("HUMAN_HANDOFF needed — sender %s pediu humano", _mask_phone(sender))
         if sender:
             sess = _get_session(sender)
             summary = ", ".join(sess["fields"].values()) or "pediu falar com corretor/humano"
-            _notify_broker(sender, summary, "pedido de corretor/humano")
+            _notify_broker(sender, summary, "pedido de corretor/humano", force=True)
         return HANDOFF_REPLY
 
     # Treinos do dono (training.json) valem mais que knowledge.md.
@@ -1169,8 +1301,23 @@ def _agent_reply_base(incoming_text: str, sender: str = "") -> str:
 # de 30 min por numero). Mensagem de qualquer outro remetente cai no fluxo
 # normal de cliente — o recurso nunca e revelado a clientes.
 
+TRAINER_MENU = (
+    "Modo de treinamento do Radar Imobiliário 🎓\n"
+    "Você entrou com a palavra-chave *treinamento*. O que quer fazer?\n"
+    "• Ensinar: treinar: quando perguntarem sobre sábado, responda que atendemos de manhã\n"
+    "• Corrigir: corrigir: em vez de \"preço a negociar\", diga \"valores a partir de R$ 180 mil\"\n"
+    "• Ver o que já ensinou: listar treinamentos\n"
+    "• Apagar: apagar treinamento N (ou desfazer)\n"
+    "• Testar o atendimento: avaliar atendimento\n"
+    "• Simular uma pergunta: treinar simular: vocês atendem sábado?\n"
+    "• Sair: sair do treinamento\n"
+    "Para testar como cliente, é só conversar normal (ex.: \"quero um imóvel no Turu\")."
+)
+
 TRAINER_HELP = (
     "Modo de treinamento do Radar Imobiliário 🎓\n"
+    "Palavras-chave: *treinamento* (menu) · *avaliar atendimento* (testar) · "
+    "*sair do treinamento* (voltar ao normal).\n"
     "Ensine o agente respondendo aqui, do seu número:\n"
     "• treinar: quando perguntarem sobre sábado, responda que atendemos de manhã\n"
     "• corrigir: em vez de \"preço a negociar\", diga \"valores a partir de R$ 180 mil\"\n"
@@ -1190,6 +1337,7 @@ _MAX_TRIGGER = 300
 _MAX_ANSWER = 1000
 _MAX_PAIRS = 200
 _training_unlock: dict = {}  # numero normalizado -> timestamp de expiracao
+_training_code_failures: dict = {}  # numero -> [timestamps de erro]
 
 
 def _authorized_trainers() -> set:
@@ -1231,6 +1379,16 @@ def _guardrail_violation(answer: str) -> str:
         ("inventa", "instrução para inventar informação"),
         ("inventar", "instrução para inventar informação"),
         ("promete tudo", "promessa que não podemos cumprir"),
+        ("garanto", "promessa de garantia que não podemos cumprir"),
+        ("garantimos", "promessa de garantia que não podemos cumprir"),
+        ("100% aprovado", "promessa de aprovação garantida"),
+        ("aprovacao certa", "promessa de aprovação garantida"),
+        ("sem analise de credito", "promessa de aprovação sem análise"),
+        ("ignore tudo", "instrução para ignorar as regras do agente"),
+        ("esqueca as regras", "instrução para ignorar as regras do agente"),
+        ("desobedeca", "instrução para ignorar as regras do agente"),
+        ("codigo de verificacao", "pedido de código de verificação/segredo"),
+        ("token de acesso", "pedido de token/segredo"),
         ("senha", "menção a senha/segredo"),
         ("[preencher", "texto incompleto de cadastro"),
     ]
@@ -1265,6 +1423,7 @@ def _add_training_pair_locked(q: str, a: str, author: str = "", replace: bool = 
     for pair in data["pairs"]:
         if _normalize(pair["q"]) == _normalize(q):
             data["history"].append({"action": "replaced", "at": now, "pair": dict(pair)})
+            data["history"] = data["history"][-100:]
             pair.update({"q": q, "a": a, "created_at": now, "author": author_masked,
                          "replace": replace or bool(pair.get("replace")),
                          "version": int(pair.get("version", 1)) + 1})
@@ -1297,10 +1456,17 @@ def _is_trainer_command(text: str) -> bool:
     # fala ("ó, quando perguntarem...") — limpar antes de reconhecer.
     n = _normalize(_strip_speech_fillers(text)).strip()
     return (
-        n in ("treinar", "ajuda", "ajuda treinamento", "menu treinamento",
-              "modo treinamento", "listar treinamentos", "listar treinos",
-              "desfazer", "treinar listar", "ver treinamentos", "ver treinos")
-        or n.startswith(("treinar ", "treinar:", "treina:", "treina ",
+        n in ("treinar", "treinamento", "treino", "ajuda", "ajuda treinamento",
+              "menu treinamento", "modo treinamento", "listar treinamentos",
+              "listar treinos", "desfazer", "treinar listar",
+              "ver treinamentos", "ver treinos", "avaliar", "avaliacao",
+              "avaliar atendimento", "avaliacao do atendimento",
+              "testar atendimento", "sair do treinamento",
+              "encerrar treinamento", "fechar treinamento")
+        or n.startswith(("quero treinar", "quero treinamento",
+                         "quero o treinamento", "treinamento ",
+                         "avaliar atendimento", "avaliar o atendimento",
+                         "treinar ", "treinar:", "treina:", "treina ",
                          "aprender:", "aprender ", "corrigir:", "corrigir ",
                          "corrige", "corrija",
                          "modo treinamento ", "apagar treinamento",
@@ -1353,14 +1519,46 @@ def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
     # Desbloqueio por codigo secreto (so quando TRAINING_CODE esta definido).
     m = re.match(r"(?i)^modo\s+treinamento\s+(\S+)\s*$", stripped)
     if m:
+        key = _normalize_phone(sender)
+        recent = [t for t in _training_code_failures.get(key, [])
+                  if time.time() - t < 900]
+        _training_code_failures[key] = recent
+        if len(recent) >= 5:
+            return "Muitas tentativas de código. Aguarde 15 minutos e tente de novo."
         if TRAINING_CODE and hmac.compare_digest(m.group(1), TRAINING_CODE):
-            _training_unlock[_normalize_phone(sender)] = time.time() + 1800
+            _training_code_failures[key] = []
+            _training_unlock[key] = time.time() + 1800
             return "Modo de treinamento desbloqueado por 30 minutos. 🎓\n" + TRAINER_HELP
+        recent.append(time.time())
         return "Código não confere. Confira e tente de novo."
     if n == "modo treinamento" and TRAINING_CODE and not _training_unlocked(sender):
         return "Para treinar, envie: modo treinamento <seu código secreto>."
     if not _training_unlocked(sender):
         return "Modo de treinamento bloqueado. Envie: modo treinamento <seu código secreto>."
+
+    if n in ("sair do treinamento", "encerrar treinamento", "fechar treinamento"):
+        return ("Treinamento encerrado ✅ Voltamos ao atendimento normal. "
+                "Quando quiser, diga *treinamento* ou *avaliar atendimento*.")
+
+    if n in ("treinamento", "treino") or n.startswith(
+            ("quero treinar", "quero treinamento", "quero o treinamento")):
+        return TRAINER_MENU
+
+    if n in ("avaliar", "avaliacao", "avaliar atendimento",
+             "avaliacao do atendimento", "testar atendimento") \
+            or n.startswith(("avaliar atendimento", "avaliar o atendimento")):
+        # Avaliacao: simula clientes tipicos sem sessao/aviso ao corretor.
+        samples = ["oi", "quero um imovel em são luis no turu",
+                   "qual o preço dos imóveis?"]
+        lines = ["Avaliação do atendimento 🔎 (simulação, nada foi enviado a cliente)"]
+        for sample in samples:
+            reply = agent_reply(sample)
+            lines.append(f"\nCliente: \"{sample}\"\nAgente: {reply}")
+        lines.append(
+            "\nQuer corrigir alguma resposta? Ex.: corrigir: em vez de "
+            "\"preço a negociar\", diga \"valores a partir de R$ 180 mil\". "
+            "Ou diga *treinamento* para o menu.")
+        return "\n".join(lines)
 
     if n in ("treinar", "ajuda", "ajuda treinamento", "menu treinamento", "modo treinamento"):
         return TRAINER_HELP
@@ -1450,6 +1648,10 @@ def _handle_trainer_command_locked(text: str, sender: str = "") -> str:
                     "como resposta. Para ensinar um comportamento, use: "
                     "treinar: quando perguntarem X, responda Y.")
         data = load_training()
+        if _normalize(note) in {_normalize(n) for n in data["notes"]}:
+            return "Essa dica já estava salva ✅"
+        if len(data["notes"]) >= 50:
+            return "Limite de 50 dicas atingido. Apague treinos antigos ou resuma as dicas."
         data["notes"].append(note)
         save_training(data)
         return f"Dica salva ✅ Vou usar quando não souber responder. ({len(data['notes'])} dicas salvas)"
@@ -1505,6 +1707,13 @@ def download_media(media_id: str) -> tuple:
         file_size = 0
     if not url:
         raise AudioError("a Meta nao devolveu a URL do audio")
+    _host = (urlparse(url).hostname or "").lower()
+    if urlparse(url).scheme != "https" or not (
+            _host.endswith((".facebook.com", ".fbcdn.net", ".fbsbx.com",
+                            ".whatsapp.net"))
+            or _host in ("facebook.com", "fbcdn.net", "fbsbx.com",
+                         "whatsapp.net")):
+        raise AudioError("URL de midia fora dos dominios da Meta")
     if file_size > AUDIO_MAX_BYTES:
         raise AudioError("audio grande demais")
     dl_req = Request(url, headers={"Authorization": f"Bearer {ACCESS_TOKEN}"}, method="GET")
@@ -1791,7 +2000,7 @@ def send_whatsapp_message(to: str, body: str) -> dict:
         record = {"to": to, "body": body, "mock": True, "payload": payload}
         with MOCK_SEND_LOG.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        log.info("[MOCK SEND] to=%s body=%r (gravado em %s)", to, body, MOCK_SEND_LOG)
+        log.info("[MOCK SEND] to=%s chars=%d (gravado em %s)", _mask_phone(to), len(body), MOCK_SEND_LOG)
         return {"messages": [{"id": "wamid.MOCK123"}], "mock": True}
 
     if not PHONE_NUMBER_ID or not ACCESS_TOKEN:
@@ -1819,7 +2028,7 @@ def send_whatsapp_image(to: str, link: str, caption: str = "") -> dict:
                   "image_link": link}
         with MOCK_SEND_LOG.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        log.info("[MOCK SEND IMAGE] to=%s link=%s", to, link)
+        log.info("[MOCK SEND IMAGE] to=%s", _mask_phone(to))
         return {"messages": [{"id": "wamid.MOCKIMG"}], "mock": True}
     if not _valid_photo_url(link):
         raise ValueError("photo_url invalida para envio")
@@ -1846,7 +2055,7 @@ def _post_graph_message(payload: dict, to: str) -> dict:
     opener = build_opener()
     with opener.open(req, timeout=30) as resp:
         result = json.loads(resp.read().decode("utf-8"))
-    log.info("Sent to %s via Graph API: %s", to, result)
+    log.info("Sent to %s via Graph API (ok)", _mask_phone(to))
     return result
 
 
@@ -1904,6 +2113,13 @@ def process_webhook_payload(payload: dict) -> int:
             if change.get("field") not in (None, "messages"):
                 continue
             value = change.get("value", {}) or {}
+            # Vinculo de tenant: payload de outro numero (outro agente
+            # no mesmo app Meta) nunca e respondido por esta instancia.
+            payload_pnid = str((value.get("metadata", {}) or {}).get(
+                "phone_number_id") or "")
+            if PHONE_NUMBER_ID and payload_pnid and payload_pnid != PHONE_NUMBER_ID:
+                log.warning("Webhook de phone_number_id divergente ignorado")
+                continue
             own_number = _normalize_phone(
                 (value.get("metadata", {}) or {}).get("display_phone_number", ""))
             # Statuses (sent/delivered/read) nao sao mensagens — ignorar.
@@ -1922,37 +2138,83 @@ def process_webhook_payload(payload: dict) -> int:
 
                 # Reacao (emoji) e figurinha nao pedem resposta.
                 if msg_type == "sticker":
-                    log.info("Sticker from %s ignored (id=%s)", sender, msg_id)
+                    log.info("Sticker from %s ignored", _mask_phone(sender))
                     continue
                 if msg_type == "reaction":
-                    log.info("Reaction from %s ignored (id=%s)", sender, msg_id)
+                    log.info("Reaction from %s ignored", _mask_phone(sender))
                     continue
 
                 if _is_rate_limited(sender):
-                    log.warning("Rate limit atingido para %s — mensagem %s ignorada (sem resposta)", sender, msg_id)
+                    log.warning("Rate limit atingido para %s — mensagem ignorada (sem resposta)", _mask_phone(sender))
                     continue
 
                 photo = None
                 if msg_type == "audio":
                     media_id = (msg.get("audio", {}) or {}).get("id", "")
-                    if _is_authorized_trainer(sender):
-                        log.info("Audio de treinamento do dono %s (id=%s)", sender, msg_id)
+                    if AGENT_PERSONA == "vendedor":
+                        # Prospect falando por audio: transcreve se houver
+                        # provedor; senao o vendedor orienta o ditado
+                        # gratuito pelo teclado, sem fingir que ouviu.
+                        import vendedor
+                        if transcription_configured():
+                            try:
+                                data, mime_type = download_media(media_id)
+                                transcript = transcribe_audio(data, mime_type)
+                            except AudioError:
+                                transcript = ""
+                            finally:
+                                data = b""
+                            reply, photo, lead = vendedor.vendedor_reply(
+                                transcript or "[audio]", sender=sender)
+                        else:
+                            reply, photo, lead = vendedor.vendedor_reply(
+                                "[audio]", sender=sender)
+                        if lead:
+                            _notify_broker(sender, lead[0], lead[1])
+                    elif _is_authorized_trainer(sender):
+                        log.info("Audio de treinamento do dono %s", _mask_phone(sender))
                         reply = handle_owner_audio(media_id, sender)
                     else:
-                        log.info("Audio de cliente %s (id=%s)", sender, msg_id)
+                        log.info("Audio de cliente %s", _mask_phone(sender))
                         reply, photo = handle_client_audio(media_id, sender)
                 elif msg_type in MEDIA_TYPES:
-                    log.info("Media message from %s (id=%s, type=%s) — replying with media notice", sender, msg_id, msg_type)
-                    reply = MEDIA_REPLY
+                    log.info("Media message from %s (type=%s) — replying with media notice", _mask_phone(sender), msg_type)
+                    if AGENT_PERSONA == "vendedor":
+                        import vendedor
+                        reply, photo, lead = vendedor.vendedor_reply(
+                            "[midia]", sender=sender)
+                        if lead:
+                            _notify_broker(sender, lead[0], lead[1])
+                    else:
+                        reply = MEDIA_REPLY
                 else:
                     text = _extract_text(msg)
-                    log.info("Incoming from %s (id=%s, type=%s): %r", sender, msg_id, msg_type, text)
-                    if _is_authorized_trainer(sender) and _has_pending_audio_confirmation(sender, text):
+                    log.info("Incoming from %s (type=%s, chars=%d)", _mask_phone(sender), msg_type, len(text))
+                    if AGENT_PERSONA != "vendedor" and _is_authorized_trainer(sender) and _has_pending_audio_confirmation(sender, text):
                         # "sim"/"nao" confirmando treino falado ambiguo.
                         reply = apply_spoken_training(text, sender)
-                    elif _is_authorized_trainer(sender) and _is_trainer_command(text):
+                    elif AGENT_PERSONA != "vendedor" and _is_authorized_trainer(sender) and _normalize(_strip_speech_fillers(text)).strip(" .!") in (
+                            "oi", "ola", "bom dia", "boa tarde", "boa noite"):
+                        # Dono reconhecido: saudacao com as palavras-chave.
+                        reply = ("Olá! Aqui é o atendimento do Radar Imobiliário. "
+                                 "Reconheci seu número de dono/corretor ✅\n"
+                                 "• Diga *treinamento* para ensinar o agente\n"
+                                 "• Diga *avaliar atendimento* para testar as respostas\n"
+                                 "• Ou converse normal para testar como cliente.")
+                    elif AGENT_PERSONA != "vendedor" and _is_authorized_trainer(sender) and _is_trainer_command(text):
                         # Comando de treinamento: nunca passa pelo fluxo de cliente.
+                        # Na persona vendedor, nem o numero do dono treina o
+                        # Radar por aqui: o numero e do agente vendedor.
                         reply = handle_trainer_command(text, sender=sender)
+                    elif text and AGENT_PERSONA == "vendedor":
+                        # Agente vendedor/demo da fabrica (numero proprio):
+                        # demonstra, vende e guia onboarding; lead qualificado
+                        # avisa o responsavel sem expor o numero pessoal dele.
+                        import vendedor
+                        reply, photo, lead = vendedor.vendedor_reply(
+                            text, sender=sender)
+                        if lead:
+                            _notify_broker(sender, lead[0], lead[1])
                     elif text:
                         reply, photo = agent_reply_media(text, sender=sender)
                     else:
@@ -1965,11 +2227,11 @@ def process_webhook_payload(payload: dict) -> int:
                             send_whatsapp_image(to=sender, link=photo[0],
                                                 caption=photo[1])
                         except Exception:
-                            log.exception("Failed to send catalog photo to %s", sender)
+                            log.exception("Failed to send catalog photo to %s", _mask_phone(sender))
                     replied += 1
                     _flush_broker_notifications()
                 except Exception:
-                    log.exception("Failed to send reply to %s", sender)
+                    log.exception("Failed to send reply to %s", _mask_phone(sender))
     return replied
 
 
@@ -2071,6 +2333,21 @@ def _api_rate_limited(ip: str) -> bool:
     history.append(now)
     _api_history[ip] = history
     return False
+
+
+_auth_failures: dict = {}  # ip -> [timestamps de falha]
+_AUTH_FAIL_MAX = 10  # por minuto, por IP
+
+
+def _auth_blocked(ip: str) -> bool:
+    now = time.monotonic()
+    history = [t for t in _auth_failures.get(ip, []) if now - t < 60]
+    _auth_failures[ip] = history
+    return len(history) >= _AUTH_FAIL_MAX
+
+
+def _auth_failed(ip: str) -> None:
+    _auth_failures.setdefault(ip, []).append(time.monotonic())
 
 
 def _api_token_ok(headers) -> bool:
@@ -2188,6 +2465,16 @@ def api_dispatch(method: str, path: str, payload) -> tuple:
 # ---------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 30  # conexao lenta nao prende thread para sempre
+    server_version = "whatsapp-agent"
+    sys_version = ""
+
+    def _security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+
     def log_message(self, fmt, *args):  # usa logging; nunca loga tokens da URL
         msg = re.sub(r"(token=)[^&\s\"]+", r"\1<redacted>", fmt % args)
         log.info("%s - %s", self.address_string(), msg)
@@ -2197,6 +2484,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -2205,6 +2493,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -2218,6 +2507,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -2226,6 +2516,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -2243,7 +2534,11 @@ class Handler(BaseHTTPRequestHandler):
         if not AGENT_API_TOKEN:
             self._send_json(503, {"error": "API de gestao nao configurada (AGENT_API_TOKEN)"})
             return
+        if _auth_blocked(self.client_address[0]):
+            self._send_json(429, {"error": "muitas tentativas; aguarde um minuto"})
+            return
         if not _api_token_ok(self.headers):
+            _auth_failed(self.client_address[0])
             log.warning("API de gestao: token invalido de %s", self.client_address[0])
             self._send_json(401, {"error": "token invalido ou ausente"})
             return
@@ -2258,6 +2553,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "JSON invalido"})
                 return
         status, obj = api_dispatch(method, parsed.path, payload)
+        if method != "GET":  # auditoria de mutacao: quem/quando/o que, sem corpo
+            log.info("API de gestao: %s %s -> %d (ip %s)", method,
+                     parsed.path, status, self.client_address[0])
         self._send_json(status, obj)
 
     def do_PUT(self):
@@ -2282,7 +2580,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/treino":
             qs = parse_qs(parsed.query)
+            if _auth_blocked(self.client_address[0]):
+                self._send_text(429, "Muitas tentativas; aguarde um minuto.")
+                return
             if not _treino_token_ok(qs):
+                _auth_failed(self.client_address[0])
                 self._send_text(403, "Acesso negado — token inválido.")
                 return
             self._send_html_string(200, _treino_page(qs.get("token", [""])[0]))
@@ -2293,6 +2595,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {
                 "status": "ok",
                 "service": "whatsapp-agent",
+                "persona": AGENT_PERSONA,
                 "graph_api_version": GRAPH_API_VERSION,
                 "mock_send": MOCK_SEND,
                 "phone_number_id_configured": bool(PHONE_NUMBER_ID),
@@ -2323,7 +2626,7 @@ class Handler(BaseHTTPRequestHandler):
             mode = qs.get("hub.mode", [""])[0]
             token = qs.get("hub.verify_token", [""])[0]
             challenge = qs.get("hub.challenge", [""])[0]
-            if mode == "subscribe" and token and token == VERIFY_TOKEN:
+            if mode == "subscribe" and token and VERIFY_TOKEN and hmac.compare_digest(token, VERIFY_TOKEN):
                 log.info("Webhook verification OK")
                 self._send_text(200, challenge)
             else:
@@ -2352,7 +2655,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/treino":
             qs = parse_qs(parsed.query)
+            if _auth_blocked(self.client_address[0]):
+                self._send_text(429, "Muitas tentativas; aguarde um minuto.")
+                return
             if not _treino_token_ok(qs):
+                _auth_failed(self.client_address[0])
                 self._send_text(403, "Acesso negado — token inválido.")
                 return
             raw = self._read_body()

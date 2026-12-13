@@ -187,6 +187,10 @@ def start_server(port, mock_log, knowledge_path=None, log_file=None,
         "MOCK_SEND": "1",
         "MOCK_SEND_LOG": str(mock_log),
         "RATE_LIMIT_PER_MINUTE": rate_limit,
+        # Sem treinador padrao no molde (fail-closed): o teste declara o seu.
+        "TRAINER_PHONE": TRAINER,
+        "BROKER_PHONE": broker_phone or "",
+        "TRAINING_CODE": "",
     })
     if knowledge_path:
         env["KNOWLEDGE_PATH"] = str(knowledge_path)
@@ -615,6 +619,53 @@ def main():
                 check("Cliente nao ve o modo de treinamento",
                       "Modo de treinamento" not in sent3[-1]["body"], f"(sent={sent3[-1:]})")
 
+                # 35b. Transcricao real 13/12/2026: palavras-chave do dono
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30a", TRAINER, "oi"))
+                sent3 = read_mock_log(mock_log3)
+                check("Dono reconhecido na saudacao, sem audio fantasma",
+                      "dono/corretor" in sent3[-1]["body"]
+                      and "Recebi seu áudio" not in sent3[-1]["body"],
+                      f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30b", TRAINER, "quero treinar para melhorar o atendimento"))
+                sent3 = read_mock_log(mock_log3)
+                check("'quero treinar...' entra no menu de treinamento",
+                      "Modo de treinamento" in sent3[-1]["body"]
+                      and "avaliar atendimento" in sent3[-1]["body"],
+                      f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30c", TRAINER, "treinamento"))
+                sent3 = read_mock_log(mock_log3)
+                check("'treinamento' abre o menu (nao triagem de cliente)",
+                      "Modo de treinamento" in sent3[-1]["body"]
+                      and "comprar ou alugar" not in sent3[-1]["body"],
+                      f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30d", TRAINER, "avaliar atendimento"))
+                sent3 = read_mock_log(mock_log3)
+                check("'avaliar atendimento' simula e mostra bairro Turu",
+                      "Avaliação do atendimento" in sent3[-1]["body"]
+                      and "turu" in sent3[-1]["body"].lower(),
+                      f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30e", TRAINER, "sair do treinamento"))
+                sent3 = read_mock_log(mock_log3)
+                check("'sair do treinamento' encerra",
+                      "encerrado" in sent3[-1]["body"], f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30f", "5511999998888", "treinamento"))
+                sent3 = read_mock_log(mock_log3)
+                check("Cliente dizendo 'treinamento' nao entra nem ve comandos",
+                      "Modo de treinamento" not in sent3[-1]["body"]
+                      and "treinar:" not in sent3[-1]["body"],
+                      f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30g", "5511999997777", "avaliar atendimento"))
+                sent3 = read_mock_log(mock_log3)
+                check("Cliente dizendo 'avaliar atendimento' nao ve simulacao",
+                      "Avaliação do atendimento" not in sent3[-1]["body"],
+                      f"(sent={sent3[-1:]})")
+                post_webhook(BASE_URL_TRAINER, meta_payload("wamid.TR30h", "5511888887777", "quero um imovel em são luis no maranhão no turu"))
+                sent3 = read_mock_log(mock_log3)
+                check("Triagem anota cidade E bairro (Turu)",
+                      "turu" in sent3[-1]["body"].lower()
+                      and "são luis" in sent3[-1]["body"].lower(),
+                      f"(sent={sent3[-1:]})")
+
         finally:
             proc3.terminate()
             try:
@@ -820,6 +871,9 @@ def main():
             "TRANSCRIPTION_API_KEY": "chave-de-teste-falsa",
             "TRANSCRIPTION_PROVIDER": "groq",
             "WHATSAPP_ACCESS_TOKEN": "test_token",
+            "WHATSAPP_PHONE_NUMBER_ID": "123456789",
+            "TRAINER_PHONE": TRAINER,
+            "BROKER_PHONE": "",
             "RATE_LIMIT_PER_MINUTE": "100",
             "LOG_FILE": str(tmp / "audio.log"),
         })
